@@ -38,10 +38,13 @@ jobs:
       - name: Build Tauri bundle
         uses: tauri-apps/tauri-action@v0
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN || secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         with:
           args: ${{ matrix.args }}
+          owner: "trghoangminh"
+          repo: "quotaFlow-releases"
+          releaseCommitish: "main"
           tagName: v__VERSION__
           releaseName: "QuotaFlow v__VERSION__"
           releaseBody: "macOS (.dmg/.app) and Windows (.exe/.msi) builds"
