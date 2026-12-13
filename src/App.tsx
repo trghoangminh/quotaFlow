@@ -2,7 +2,9 @@ import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Minus, Pin, PinOff, RefreshCw } from "lucide-react";
+import { check, Update } from "@tauri-apps/plugin-updater";
+import { relaunch } from "@tauri-apps/plugin-process";
+import { ArrowDownCircle, Minus, Pin, PinOff, RefreshCw } from "lucide-react";
 import { OrchestratorState, QuotaSnapshot } from "./types/quota";
 import { ProviderCard } from "./components/ProviderCard";
 import { DualAiPanel } from "./components/DualAiPanel";
@@ -60,6 +62,9 @@ export function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [pinned, setPinned] = useState(false);
   const [orchState, setOrchState] = useState<OrchestratorState>(INITIAL_ORCH);
+  const [pendingUpdate, setPendingUpdate] = useState<Update | null>(null);
+  const [updating, setUpdating] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<string>("");
 
   const fetchQuotas = useCallback(async (forceApi: boolean) => {
     setRefreshing(true);
@@ -74,6 +79,45 @@ export function App() {
     }
   }, []);
 
+  const checkForUpdate = useCallback(async () => {
+    try {
+      const update = await check();
+      if (update?.available) {
+        setPendingUpdate(update);
+      }
+    } catch {
+      // Ignore network/no-release errors silently
+    }
+  }, []);
+
+  const installUpdate = async () => {
+    if (!pendingUpdate || updating) return;
+    setUpdating(true);
+    setUpdateProgress("Downloading...");
+    try {
+      let downloaded = 0;
+      let total = 0;
+      await pendingUpdate.downloadAndInstall((event) => {
+        if (event.event === "Started") {
+          total = event.data.contentLength ?? 0;
+        } else if (event.event === "Progress") {
+          downloaded += event.data.chunkLength;
+          if (total > 0) {
+            const pct = Math.min(100, Math.round((downloaded / total) * 100));
+            setUpdateProgress(`${pct}%`);
+          }
+        } else if (event.event === "Finished") {
+          setUpdateProgress("Restarting...");
+        }
+      });
+      await relaunch();
+    } catch (err) {
+      console.error("Update failed:", err);
+      setUpdating(false);
+      setUpdateProgress("");
+    }
+  };
+
   const togglePin = async () => {
     const next = !pinned;
     setPinned(next);
@@ -86,6 +130,7 @@ export function App() {
 
   useEffect(() => {
     fetchQuotas(false);
+    checkForUpdate();
 
     const unlistenQuota = listen<QuotaSnapshot[]>("quota-updated", (event) => {
       setSnapshots(event.payload);
@@ -103,7 +148,7 @@ export function App() {
       unlistenQuota.then((u) => u());
       unlistenOrch.then((u) => u());
     };
-  }, [fetchQuotas]);
+  }, [fetchQuotas, checkForUpdate]);
 
   const lastUpdated =
     snapshots.length > 0
@@ -192,6 +237,22 @@ export function App() {
         </div>
       </header>
 
+      {pendingUpdate && (
+        <div className="flex items-center justify-between border-b border-indigo-500/20 bg-indigo-500/10 px-4 py-1.5 text-[11px]">
+          <span className="font-medium text-indigo-200">
+            Update v{pendingUpdate.version} ready
+          </span>
+          <button
+            onClick={installUpdate}
+            disabled={updating}
+            className="inline-flex items-center gap-1 rounded-md bg-indigo-500 px-2 py-0.5 text-[10px] font-semibold text-white transition hover:bg-indigo-400 disabled:opacity-60"
+          >
+            <ArrowDownCircle className="h-3 w-3" />
+            {updating ? updateProgress : "Install & Restart"}
+          </button>
+        </div>
+      )}
+
       <main className="flex-1 overflow-y-auto p-3.5">
         {tab === "quotas" ? (
           <div className="space-y-3">
@@ -212,7 +273,13 @@ export function App() {
         <span className="tabular-nums">
           Last synced {formatUpdatedAt(lastUpdated)}
         </span>
-        <span>{pinned ? "Pinned" : "Auto-hide"}</span>
+        <button
+          onClick={checkForUpdate}
+          className="text-zinc-500 transition hover:text-zinc-300"
+          title="Check for updates"
+        >
+          v0.1.0 · {pinned ? "Pinned" : "Auto-hide"}
+        </button>
       </footer>
     </div>
   );
