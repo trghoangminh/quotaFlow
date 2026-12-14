@@ -53,6 +53,12 @@ export type RoundStatus =
   | "verify_failed"
   | "no_changes";
 
+export interface TokenUsage {
+  input: number;
+  cacheRead: number;
+  output: number;
+}
+
 export interface RoundState {
   index: number;
   status: RoundStatus;
@@ -61,6 +67,9 @@ export interface RoundState {
   reviewOutput: string;
   changedFiles: string[];
   diffStat: string;
+  codeTokens: number | null;
+  reviewTokens: TokenUsage | null;
+  resumed: boolean;
   startedAt: number;
   finishedAt: number | null;
 }
@@ -76,9 +85,11 @@ export interface OrchestratorState {
   baseSha: string;
   pushBranch: string;
   verifyCmd: string;
+  usePlan: boolean;
   maxRounds: number;
   round: number;
   planOutput: string;
+  planTokens: TokenUsage | null;
   rounds: RoundState[];
   diffOutput: string;
   changedFiles: string[];
@@ -107,4 +118,7 @@ export interface RunOptions {
   autoCommit: boolean;
   autoPush: boolean;
   pushBranch: string;
+  usePlan: boolean;
+  claudeEffort: string;
+  claudeModel: string;
 }

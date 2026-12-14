@@ -51,6 +51,35 @@ export function SettingsView({ settings, update }: { settings: Settings; update:
             />
           </Row>
           <Row
+            title="Claude lập kế hoạch trước"
+            desc="Tắt để tiết kiệm: Codex tự đọc code và làm, Claude chỉ review. Nên bật cho task lớn hoặc mơ hồ."
+          >
+            <Toggle on={settings.usePlan} onChange={(v) => update({ usePlan: v })} />
+          </Row>
+          <Row
+            title="Mức suy nghĩ của Claude"
+            desc="Effort thấp hơn = ít token hơn. medium đủ cho review thông thường; high cho thay đổi phức tạp."
+          >
+            <select
+              value={settings.claudeEffort}
+              onChange={(e) => update({ claudeEffort: e.target.value })}
+              className={`${input} w-32`}
+            >
+              <option value="">Mặc định</option>
+              <option value="low">low</option>
+              <option value="medium">medium</option>
+              <option value="high">high</option>
+            </select>
+          </Row>
+          <Row title="Model Claude" desc="Để trống = mặc định của gói. Ví dụ: sonnet (rẻ hơn), opus (kỹ hơn), haiku (rẻ nhất).">
+            <input
+              value={settings.claudeModel}
+              onChange={(e) => update({ claudeModel: e.target.value.trim() })}
+              placeholder="mặc định"
+              className={`${input} w-40 font-mono`}
+            />
+          </Row>
+          <Row
             title="Lệnh kiểm tra sau mỗi lượt code"
             desc={
               <>
@@ -92,7 +121,7 @@ export function SettingsView({ settings, update }: { settings: Settings; update:
 
         <div className="mt-6 max-w-3xl space-y-2 text-[12px] leading-relaxed text-zinc-500">
           <p>
-            <b className="text-zinc-300">An toàn:</b> Claude chạy ở chế độ <code>--permission-mode plan</code> (chỉ đọc). Codex chạy{" "}
+            <b className="text-zinc-300">An toàn & tiết kiệm:</b> Claude chỉ có tool Read/Grep/Glob (không sửa được file), không nạp MCP và skill — giảm ~75% token nền mỗi lượt. Từ vòng 2, Codex và Claude nối tiếp phiên cũ nên không đọc lại repo, Claude chỉ nhận phần diff mới. Codex chạy{" "}
             <code>--sandbox workspace-write</code>: chỉ ghi trong repo, không có mạng. Repo phải sạch (không có thay đổi chưa commit) trước khi chạy.
           </p>
           <p>

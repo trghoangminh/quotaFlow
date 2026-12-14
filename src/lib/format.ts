@@ -19,6 +19,17 @@ export function formatDateTime(unixSec: number): string {
   });
 }
 
+export function fmtTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1000) return `${(n / 1000).toFixed(n >= 10_000 ? 0 : 1)}k`;
+  return `${n}`;
+}
+
+/** Token "mới" của Claude (input + cache tạo mới + output); cache đọc lại rẻ hơn nhiều nên tách riêng. */
+export function claudeFresh(u: { input: number; output: number } | null | undefined): number {
+  return u ? u.input + u.output : 0;
+}
+
 export function shortSha(sha: string | null | undefined): string {
   return sha ? sha.slice(0, 7) : "";
 }

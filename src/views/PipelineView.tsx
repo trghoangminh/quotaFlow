@@ -21,11 +21,18 @@ import {
   ShieldCheck,
   Square,
   Terminal,
+  Workflow,
   XCircle,
 } from "lucide-react";
 import { OrchestratorState, RoundState } from "../types/quota";
 import { Settings, toRunOptions } from "../lib/settings";
-import { formatDuration, OUTCOME_META, projectName, shortSha } from "../lib/format";
+import { claudeFresh, fmtTokens, formatDuration, OUTCOME_META, projectName, shortSha } from "../lib/format";
+import { TokenUsage } from "../types/quota";
+
+function claudeTok(u: TokenUsage | null | undefined): string | undefined {
+  if (!u) return undefined;
+  return `${fmtTokens(claudeFresh(u))} tok${u.cacheRead ? ` (+${fmtTokens(u.cacheRead)} cache)` : ""}`;
+}
 import { PageHeader } from "../components/PageHeader";
 
 type Agent = "claude" | "codex" | "shell" | "git";
@@ -38,6 +45,7 @@ interface Step {
   status: StepStatus;
   badge?: string;
   round?: number;
+  tokens?: string;
 }
 
 const AGENT_META: Record<Agent, { label: string; cls: string }> = {
@@ -57,6 +65,8 @@ function roundSteps(s: OrchestratorState, r: RoundState, isLast: boolean): Step[
   if (r.status === "code") code.status = live ? "active" : failedHere ? "error" : "pending";
   if (r.status === "no_changes") code = { ...code, status: "warn", badge: "Không có thay đổi" };
   else if (r.diffStat) code.badge = r.diffStat.replace(/ files? changed/, " file").replace(/insertions?\(\+\)/, "+").replace(/deletions?\(-\)/, "−");
+  if (r.resumed && r.index > 1) code.badge = `nối tiếp phiên${code.badge ? ` · ${code.badge}` : ""}`;
+  if (r.codeTokens) code.tokens = `${fmtTokens(r.codeTokens)} tok`;
   steps.push(code);
 
   // Verify
@@ -75,6 +85,7 @@ function roundSteps(s: OrchestratorState, r: RoundState, isLast: boolean): Step[
   else if (r.status === "lgtm") Object.assign(rv, { status: "done", badge: "LGTM" });
   else if (r.status === "changes") Object.assign(rv, { status: "warn", badge: "Cần sửa → gửi Codex" });
   else if (r.status === "verify_failed" || r.status === "no_changes") rv.status = "skipped";
+  rv.tokens = claudeTok(r.reviewTokens);
   steps.push(rv);
   return steps;
 }
@@ -82,10 +93,12 @@ function roundSteps(s: OrchestratorState, r: RoundState, isLast: boolean): Step[
 function buildSteps(s: OrchestratorState): Step[] {
   if (!s.id) return [];
   const steps: Step[] = [];
-  const plan: Step = { key: "plan", title: "Lập kế hoạch", agent: "claude", status: "done" };
-  if (s.phase === "preflight" || s.phase === "plan") plan.status = s.running ? "active" : "pending";
-  if (!s.running && s.rounds.length === 0 && (s.outcome === "error" || s.outcome === "cancelled")) plan.status = "error";
-  steps.push(plan);
+  if (s.usePlan) {
+    const plan: Step = { key: "plan", title: "Lập kế hoạch", agent: "claude", status: "done", tokens: claudeTok(s.planTokens) };
+    if (s.phase === "preflight" || s.phase === "plan") plan.status = s.running ? "active" : "pending";
+    if (!s.running && s.rounds.length === 0 && (s.outcome === "error" || s.outcome === "cancelled")) plan.status = "error";
+    steps.push(plan);
+  }
 
   s.rounds.forEach((r, i) => steps.push(...roundSteps(s, r, i === s.rounds.length - 1)));
 
@@ -186,7 +199,16 @@ export function PipelineView({ live, viewing, onExitViewing, settings, rememberW
   const logRef = useRef<HTMLDivElement>(null);
 
   const steps = useMemo(() => buildSteps(s), [s]);
-  const followKey = steps.filter((x) => x.status === "active").pop()?.key ?? steps[steps.length - 1]?.key ?? "plan";
+  const followKey = steps.filter((x) => x.status === "active").pop()?.key ?? steps[steps.length - 1]?.key ?? "";
+  const totals = useMemo(() => {
+    let claude = claudeFresh(s.planTokens);
+    let codex = 0;
+    for (const r of s.rounds) {
+      claude += claudeFresh(r.reviewTokens);
+      codex += r.codeTokens ?? 0;
+    }
+    return { claude, codex };
+  }, [s]);
   const currentKey = selected ?? followKey;
   const output = stepOutput(s, currentKey);
   const currentStep = steps.find((x) => x.key === currentKey);
@@ -248,7 +270,7 @@ export function PipelineView({ live, viewing, onExitViewing, settings, rememberW
             "Pipeline"
           )
         }
-        subtitle={readOnly ? s.workdir : "Claude lập kế hoạch → Codex code → Claude review → lặp đến khi duyệt → push"}
+        subtitle={readOnly ? s.workdir : "Codex code → kiểm tra → Claude review → lặp đến khi duyệt → push"}
         actions={
           s.id && (
             <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[12px] font-medium ring-1 ${meta.tone}`}>
@@ -331,6 +353,7 @@ export function PipelineView({ live, viewing, onExitViewing, settings, rememberW
                 title="Đổi trong Cài đặt"
               >
                 <Chip icon={<RotateCw className="h-3 w-3" />}>Lặp đến khi LGTM · tối đa {settings.maxRounds}</Chip>
+                <Chip icon={<Workflow className="h-3 w-3" />}>{settings.usePlan ? "Claude lập plan" : "Bỏ plan (tiết kiệm)"}</Chip>
                 <Chip icon={<ShieldCheck className="h-3 w-3" />}>{settings.verifyCmd ? settings.verifyCmd : "Không có lệnh kiểm tra"}</Chip>
                 <Chip icon={<GitCommitHorizontal className="h-3 w-3" />}>
                   {!settings.autoCommit ? "Không tự commit" : settings.autoPush ? `Commit + push → ${settings.pushBranch}` : "Chỉ commit"}
@@ -395,7 +418,13 @@ export function PipelineView({ live, viewing, onExitViewing, settings, rememberW
                         <StatusIcon status={st.status} />
                         <div className="min-w-0 flex-1">
                           <div className={`text-[13px] font-medium ${st.status === "skipped" ? "text-zinc-600" : "text-zinc-100"}`}>{st.title}</div>
-                          {st.badge && <div className="truncate text-[11px] text-zinc-500">{st.badge}</div>}
+                          {(st.badge || st.tokens) && (
+                            <div className="truncate text-[11px] text-zinc-500">
+                              {st.badge}
+                              {st.badge && st.tokens ? " · " : ""}
+                              {st.tokens && <span className="tabular-nums text-zinc-600">{st.tokens}</span>}
+                            </div>
+                          )}
                         </div>
                         <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ring-1 ${AGENT_META[st.agent].cls}`}>
                           {AGENT_META[st.agent].label}
@@ -502,6 +531,12 @@ export function PipelineView({ live, viewing, onExitViewing, settings, rememberW
               </span>
             )}
             {s.commitSha && <span className="font-mono">{shortSha(s.commitSha)}</span>}
+            {(totals.claude > 0 || totals.codex > 0) && (
+              <span className="ml-auto tabular-nums">
+                Token: <span className="text-orange-300/80">Claude {fmtTokens(totals.claude)}</span> ·{" "}
+                <span className="text-sky-300/80">Codex {fmtTokens(totals.codex)}</span>
+              </span>
+            )}
           </footer>
         </section>
       </div>

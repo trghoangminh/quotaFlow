@@ -16,6 +16,9 @@ export const DEFAULT_SETTINGS: Settings = {
   autoCommit: true,
   autoPush: true,
   pushBranch: "main",
+  usePlan: false,
+  claudeEffort: "medium",
+  claudeModel: "",
 };
 
 function load(): Settings {
@@ -58,5 +61,8 @@ export function toRunOptions(s: Settings): RunOptions {
     autoCommit: s.autoCommit,
     autoPush: s.autoCommit && s.autoPush,
     pushBranch: s.pushBranch,
+    usePlan: s.usePlan,
+    claudeEffort: s.claudeEffort,
+    claudeModel: s.claudeModel,
   };
 }

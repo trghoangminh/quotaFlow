@@ -45,7 +45,7 @@ export function QuotasView({
           </div>
         )}
         <p className="mt-6 max-w-4xl text-[12px] leading-relaxed text-zinc-500">
-          Mỗi phiên Dual-AI tốn ít nhất 2 lượt Claude (plan + review) và thêm 1 lượt Claude + 1 lượt Codex cho mỗi vòng sửa.
+          Mỗi phiên tốn 1 lượt Codex + 1 lượt Claude review cho mỗi vòng (thêm 1 lượt Claude nếu bật lập kế hoạch). Số token từng bước hiện ở trang Pipeline.
           Khi quota 5 giờ còn dưới 15%, app sẽ gửi thông báo.
         </p>
       </div>

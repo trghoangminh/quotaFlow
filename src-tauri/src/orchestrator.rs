@@ -19,7 +19,9 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const CANCELLED: &str = "Đã huỷ theo yêu cầu";
 /// Giới hạn kích thước diff gửi cho reviewer (byte).
-const MAX_DIFF_BYTES: usize = 160_000;
+const MAX_DIFF_BYTES: usize = 60_000;
+/// Claude chỉ được đọc: giảm định nghĩa tool nạp vào context và đảm bảo không sửa file.
+const CLAUDE_TOOLS: &str = "Read,Grep,Glob";
 /// Giới hạn mỗi luồng output giữ trong bộ nhớ/UI (byte).
 const MAX_LOG_BYTES: usize = 400_000;
 
@@ -37,6 +39,12 @@ pub struct RunOptions {
     pub auto_commit: bool,
     pub auto_push: bool,
     pub push_branch: String,
+    /// Cho Claude lập kế hoạch trước (tốn thêm 1 lượt Claude đọc repo).
+    pub use_plan: bool,
+    /// low | medium | high | xhigh | max ; rỗng = mặc định của CLI
+    pub claude_effort: String,
+    /// Model Claude (vd: sonnet, opus, haiku); rỗng = mặc định
+    pub claude_model: String,
 }
 
 impl Default for RunOptions {
@@ -47,6 +55,29 @@ impl Default for RunOptions {
             auto_commit: true,
             auto_push: true,
             push_branch: "main".into(),
+            use_plan: false,
+            claude_effort: "medium".into(),
+            claude_model: String::new(),
+        }
+    }
+}
+
+/// Token Claude của một bước, đọc từ transcript ~/.claude/projects/*/<session>.jsonl
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TokenUsage {
+    /// input + cache_creation (token mới đưa vào)
+    pub input: u64,
+    pub cache_read: u64,
+    pub output: u64,
+}
+
+impl TokenUsage {
+    fn minus(self, before: TokenUsage) -> TokenUsage {
+        TokenUsage {
+            input: self.input.saturating_sub(before.input),
+            cache_read: self.cache_read.saturating_sub(before.cache_read),
+            output: self.output.saturating_sub(before.output),
         }
     }
 }
@@ -62,6 +93,11 @@ pub struct RoundState {
     pub review_output: String,
     pub changed_files: Vec<String>,
     pub diff_stat: String,
+    /// Codex tự báo ("tokens used")
+    pub code_tokens: Option<u64>,
+    pub review_tokens: Option<TokenUsage>,
+    /// Vòng này Codex/Claude được nối tiếp phiên cũ (không đọc lại repo từ đầu)
+    pub resumed: bool,
     pub started_at: i64,
     pub finished_at: Option<i64>,
 }
@@ -82,9 +118,11 @@ pub struct OrchestratorState {
     pub base_sha: String,
     pub push_branch: String,
     pub verify_cmd: String,
+    pub use_plan: bool,
     pub max_rounds: u8,
     pub round: u8,
     pub plan_output: String,
+    pub plan_tokens: Option<TokenUsage>,
     pub rounds: Vec<RoundState>,
     pub diff_output: String,
     pub changed_files: Vec<String>,
@@ -406,6 +444,114 @@ fn shell_invocation(cmd: &str) -> (&'static str, Vec<String>) {
     }
 }
 
+fn claude_args(opts: &RunOptions, session: &str, resume: bool, prompt: &str) -> Vec<String> {
+    let mut a: Vec<String> = vec![
+        "-p".into(),
+        "--tools".into(),
+        CLAUDE_TOOLS.into(),
+        "--strict-mcp-config".into(),
+        "--disable-slash-commands".into(),
+    ];
+    let effort = opts.claude_effort.trim();
+    if !effort.is_empty() {
+        a.push("--effort".into());
+        a.push(effort.into());
+    }
+    let model = opts.claude_model.trim();
+    if !model.is_empty() {
+        a.push("--model".into());
+        a.push(model.into());
+    }
+    a.push(if resume { "--resume" } else { "--session-id" }.into());
+    a.push(session.into());
+    a.push(prompt.into());
+    a
+}
+
+/// Cộng usage của mọi message assistant trong transcript Claude của session.
+fn claude_usage(session: &str) -> TokenUsage {
+    let mut t = TokenUsage::default();
+    let Some(root) = dirs::home_dir().map(|h| h.join(".claude").join("projects")) else {
+        return t;
+    };
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return t;
+    };
+    for dir in entries.flatten() {
+        let file = dir.path().join(format!("{session}.jsonl"));
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        for line in text.lines() {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if v.get("type").and_then(|x| x.as_str()) != Some("assistant") {
+                continue;
+            }
+            if let Some(u) = v.pointer("/message/usage") {
+                let g = |k: &str| u.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+                t.input += g("input_tokens") + g("cache_creation_input_tokens");
+                t.cache_read += g("cache_read_input_tokens");
+                t.output += g("output_tokens");
+            }
+        }
+        break;
+    }
+    t
+}
+
+/// Lấy số sau dòng "tokens used" trong output Codex.
+fn parse_codex_tokens(output: &str) -> Option<u64> {
+    let mut lines = output.lines();
+    let mut last = None;
+    while let Some(l) = lines.next() {
+        if l.trim().eq_ignore_ascii_case("tokens used") {
+            if let Some(n) = lines.next() {
+                let digits: String = n.chars().filter(|c| c.is_ascii_digit()).collect();
+                if let Ok(v) = digits.parse() {
+                    last = Some(v);
+                }
+            }
+        }
+    }
+    last
+}
+
+fn parse_codex_session(output: &str) -> Option<String> {
+    output.lines().find_map(|l| {
+        l.trim()
+            .strip_prefix("session id:")
+            .map(|x| x.trim().to_string())
+            .filter(|x| !x.is_empty())
+    })
+}
+
+/// Chụp trạng thái working tree thành một tree object (dùng index tạm, không đụng index thật).
+async fn snapshot_tree(workdir: &str) -> Option<String> {
+    let idx = std::env::temp_dir().join(format!("qf-index-{}", uuid::Uuid::new_v4()));
+    let run = |args: &'static [&'static str]| {
+        let mut c = build_command("git", args, workdir);
+        c.env("GIT_INDEX_FILE", &idx).stdin(Stdio::null());
+        c
+    };
+    let ok = async {
+        if !run(&["read-tree", "HEAD"]).output().await.ok()?.status.success() {
+            return None;
+        }
+        if !run(&["add", "--all"]).output().await.ok()?.status.success() {
+            return None;
+        }
+        let out = run(&["write-tree"]).output().await.ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+    .await;
+    let _ = std::fs::remove_file(&idx);
+    ok
+}
+
 // ---------------------------------------------------------------------------
 // Prompt
 // ---------------------------------------------------------------------------
@@ -423,11 +569,25 @@ Task: {task}"
     )
 }
 
+const CODE_RULES: &str = "Quy tắc: tuân thủ AGENTS.md nếu có. KHÔNG commit, KHÔNG push — để mọi thay đổi trong working tree. \
+Chỉ đọc những file cần cho task. Chạy test/lint phù hợp nếu làm được. Cuối cùng tóm tắt ngắn (tối đa 5 dòng) những gì đã đổi.";
+
+/// Prompt ngắn khi nối tiếp phiên Codex cũ: Codex đã có ngữ cảnh, chỉ cần feedback.
+fn code_followup_prompt(round: u8, feedback: &str) -> String {
+    format!(
+        "Vòng sửa thứ {round}. Thay đổi hiện tại của bạn chưa được duyệt. Sửa ĐÚNG các điểm dưới đây, giữ nguyên phần đã đúng. \
+Vẫn KHÔNG commit/push. Tóm tắt ngắn khi xong.\n\n## Feedback cần xử lý\n{feedback}"
+    )
+}
+
 fn code_prompt(task: &str, plan: &str, round: u8, feedback: &str) -> String {
-    let rules = "Quy tắc: tuân thủ AGENTS.md nếu có. KHÔNG commit, KHÔNG push — để mọi thay đổi trong working tree. \
-Chạy test/lint phù hợp nếu làm được. Cuối cùng tóm tắt ngắn những gì đã đổi.";
+    let rules = CODE_RULES;
     if round == 1 {
-        format!("Triển khai task sau trong repo này theo kế hoạch đã duyệt.\n{rules}\n\n## Task\n{task}\n\n## Kế hoạch (Claude)\n{plan}")
+        if plan.trim().is_empty() {
+            format!("Triển khai task sau trong repo này. Tự đọc code liên quan rồi làm.\n{rules}\n\n## Task\n{task}")
+        } else {
+            format!("Triển khai task sau trong repo này theo kế hoạch đã duyệt.\n{rules}\n\n## Task\n{task}\n\n## Kế hoạch (Claude)\n{plan}")
+        }
     } else {
         format!(
             "Đây là vòng sửa thứ {round}. Reviewer/kiểm tra tự động chưa duyệt thay đổi hiện có trong working tree. \
@@ -441,7 +601,11 @@ Bạn được đọc file trong repo để đối chiếu. Đánh giá: đã l�
 ĐỊNH DẠNG BẮT BUỘC (tiếng Việt):\n\
 Dòng 1: đúng một trong hai `VERDICT: LGTM` hoặc `VERDICT: CHANGES`.\n\
 Nếu LGTM: dòng 2 là `COMMIT: <commit message ngắn kiểu Conventional Commits, tiếng Việt>`, sau đó tóm tắt 1-3 dòng.\n\
-Nếu CHANGES: liệt kê từng vấn đề cần sửa (file, vị trí, cách sửa). Chỉ nêu vấn đề thật ảnh hưởng tính đúng đắn/an toàn/yêu cầu task, không nêu sở thích phong cách.";
+Nếu CHANGES: liệt kê từng vấn đề cần sửa (file, vị trí, cách sửa). Chỉ nêu vấn đề thật ảnh hưởng tính đúng đắn/an toàn/yêu cầu task, không nêu sở thích phong cách.\n\
+Tiết kiệm: diff đã có đủ trong stdin; chỉ mở file khi thật sự cần thêm ngữ cảnh. Trả lời ngắn.";
+
+const REVIEW_FOLLOWUP_PROMPT: &str = "Codex đã sửa theo feedback trước của bạn. Stdin chứa kết quả kiểm tra và phần diff THAY ĐỔI kể từ vòng trước. \
+Đánh giá lại TOÀN BỘ thay đổi (vòng trước + phần mới) và trả lời đúng ĐỊNH DẠNG BẮT BUỘC như lần trước (dòng 1 là VERDICT). Trả lời ngắn.";
 
 fn parse_review(review: &str) -> (bool, Option<String>) {
     let mut verdict: Option<bool> = None;
@@ -529,6 +693,7 @@ pub async fn run_dual_ai(
             workdir,
             push_branch: opts.push_branch.clone(),
             verify_cmd: opts.verify_cmd.trim().to_string(),
+            use_plan: opts.use_plan,
             max_rounds: opts.max_rounds,
             started_at: now(),
             ..Default::default()
@@ -684,35 +849,39 @@ async fn execute(ui: &mut Ui<'_>, opts: &RunOptions, cancel: &AtomicBool) -> Res
     ui.s.branch = git(&wd, &["rev-parse", "--abbrev-ref", "HEAD"]).await?;
     let base = ui.s.base_sha.clone();
 
-    // --- Plan (Claude, chỉ đọc) ---
-    ui.set_phase("plan");
-    let out = run_streaming(
-        "claude",
-        &["-p", "--permission-mode", "plan", &plan_prompt(&task)],
-        &wd,
-        None,
-        cancel,
-        |is_err, line| {
+    // --- Plan (Claude, chỉ đọc) — tuỳ chọn ---
+    let mut plan = String::new();
+    if opts.use_plan {
+        ui.set_phase("plan");
+        let session = uuid::Uuid::new_v4().to_string();
+        let args = claude_args(opts, &session, false, &plan_prompt(&task));
+        let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        let out = run_streaming("claude", &arg_refs, &wd, None, cancel, |is_err, line| {
             if !is_err {
                 push_line(&mut ui.s.plan_output, line);
                 ui.tick();
             }
-        },
-    )
-    .await?;
-    if !out.ok {
-        return Err(format!("Claude (plan) lỗi: {}", out.detail()));
+        })
+        .await?;
+        ui.s.plan_tokens = Some(claude_usage(&session));
+        if !out.ok {
+            return Err(format!("Claude (plan) lỗi: {}", out.detail()));
+        }
+        plan = if out.stdout.is_empty() {
+            ui.s.plan_output.clone()
+        } else {
+            out.stdout.clone()
+        };
+        ui.s.plan_output = plan.clone();
+        ui.emit();
     }
-    let plan = if out.stdout.is_empty() {
-        ui.s.plan_output.clone()
-    } else {
-        out.stdout.clone()
-    };
-    ui.s.plan_output = plan.clone();
-    ui.emit();
 
     // --- Vòng code → kiểm tra → review ---
     let mut feedback = String::new();
+    let mut codex_session: Option<String> = None;
+    let mut review_session: Option<String> = None;
+    let mut prev_tree: Option<String> = None;
+
     for r in 1..=ui.s.max_rounds {
         if cancel.load(Ordering::SeqCst) {
             return Err(CANCELLED.into());
@@ -726,20 +895,44 @@ async fn execute(ui: &mut Ui<'_>, opts: &RunOptions, cancel: &AtomicBool) -> Res
         });
         ui.set_phase("code");
 
-        // Code (Codex, sandbox chỉ ghi trong workspace, không mạng)
-        let prompt = code_prompt(&task, &plan, r, &feedback);
-        let out = run_streaming(
-            "codex",
-            &["exec", "--sandbox", "workspace-write", &prompt],
-            &wd,
-            None,
-            cancel,
-            |_, line| {
-                push_line(&mut ui.cur().code_output, line);
-                ui.tick();
-            },
-        )
+        // Code (Codex, chỉ ghi trong workspace, không mạng). Vòng sau nối tiếp phiên cũ.
+        let resume_codex = codex_session.clone().filter(|_| r > 1);
+        let (args, resumed): (Vec<String>, bool) = match &resume_codex {
+            Some(sid) => (
+                vec![
+                    "exec".into(),
+                    "resume".into(),
+                    "-c".into(),
+                    "sandbox_mode=\"workspace-write\"".into(),
+                    sid.clone(),
+                    code_followup_prompt(r, &feedback),
+                ],
+                true,
+            ),
+            None => (
+                vec![
+                    "exec".into(),
+                    "--sandbox".into(),
+                    "workspace-write".into(),
+                    code_prompt(&task, &plan, r, &feedback),
+                ],
+                false,
+            ),
+        };
+        ui.cur().resumed = resumed;
+        let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        let out = run_streaming("codex", &arg_refs, &wd, None, cancel, |_, line| {
+            push_line(&mut ui.cur().code_output, line);
+            ui.tick();
+        })
         .await?;
+        {
+            let all = format!("{}\n{}", out.stderr, out.stdout);
+            ui.cur().code_tokens = parse_codex_tokens(&all);
+            if codex_session.is_none() {
+                codex_session = parse_codex_session(&all);
+            }
+        }
         if !out.ok {
             return Err(format!("Codex lỗi (exit {:?}): {}", out.code, out.detail()));
         }
@@ -755,6 +948,7 @@ async fn execute(ui: &mut Ui<'_>, opts: &RunOptions, cancel: &AtomicBool) -> Res
             .filter(|l| !l.is_empty())
             .collect();
         let stat = git(&wd, &["diff", "--shortstat", &base]).await.unwrap_or_default();
+        let tree = snapshot_tree(&wd).await;
         ui.s.diff_output = truncate_bytes(&diff, MAX_LOG_BYTES);
         ui.s.changed_files = files.clone();
         {
@@ -774,7 +968,7 @@ async fn execute(ui: &mut Ui<'_>, opts: &RunOptions, cancel: &AtomicBool) -> Res
             return Ok(());
         }
 
-        // Kiểm tra tự động (tuỳ chọn)
+        // Kiểm tra tự động (tuỳ chọn) — lỗi thì gửi thẳng cho Codex, không tốn lượt Claude
         let mut verify_note = "Không cấu hình lệnh kiểm tra.".to_string();
         if !ui.s.verify_cmd.is_empty() {
             let vcmd = ui.s.verify_cmd.clone();
@@ -792,7 +986,7 @@ async fn execute(ui: &mut Ui<'_>, opts: &RunOptions, cancel: &AtomicBool) -> Res
                 feedback = format!(
                     "Lệnh kiểm tra `{vcmd}` THẤT BẠI (exit {:?}). Sửa cho lệnh này pass. Đuôi output:\n```\n{}\n```",
                     out.code,
-                    tail_lines(&log, 120)
+                    tail_lines(&log, 80)
                 );
                 let cur = ui.cur();
                 cur.status = "verify_failed".into();
@@ -803,43 +997,84 @@ async fn execute(ui: &mut Ui<'_>, opts: &RunOptions, cancel: &AtomicBool) -> Res
             verify_note = format!("Lệnh kiểm tra `{vcmd}` PASS.");
         }
 
-        // Review (Claude, chỉ đọc)
+        // Review (Claude, chỉ đọc). Vòng sau nối tiếp phiên review cũ và chỉ gửi phần diff mới.
         ui.cur().status = "review".into();
         ui.set_phase("review");
-        let context = format!(
-            "# Task\n{task}\n\n# Kế hoạch đã duyệt\n{plan}\n\n# Kiểm tra tự động\n{verify_note}\n\n# Vòng\n{r}/{max}\n\n\
-# File thay đổi (so với {base_short})\n{files}\n\n# Git diff\n```diff\n{diff}\n```\n",
-            max = ui.s.max_rounds,
-            base_short = &base[..base.len().min(7)],
-            files = files.join("\n"),
-            diff = truncate_bytes(&diff, MAX_DIFF_BYTES),
-        );
-        let out = run_streaming(
-            "claude",
-            &["-p", "--permission-mode", "plan", REVIEW_PROMPT],
-            &wd,
-            Some(context),
-            cancel,
-            |is_err, line| {
+        let incremental = match (&review_session, &prev_tree, &tree) {
+            (Some(_), Some(prev), Some(cur)) => git(&wd, &["diff", prev, cur]).await.ok(),
+            _ => None,
+        };
+        let mut review: Option<(bool, String, TokenUsage)> = None;
+
+        if let (Some(sid), Some(inc)) = (review_session.clone(), incremental) {
+            let context = format!(
+                "# Kiểm tra tự động\n{verify_note}\n\n# Vòng\n{r}/{max}\n\n# File thay đổi tổng (so với gốc)\n{files}\n\n# Diff mới kể từ vòng trước\n```diff\n{inc}\n```\n",
+                max = ui.s.max_rounds,
+                files = files.join("\n"),
+                inc = truncate_bytes(&inc, MAX_DIFF_BYTES),
+            );
+            let before = claude_usage(&sid);
+            let args = claude_args(opts, &sid, true, REVIEW_FOLLOWUP_PROMPT);
+            let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+            let out = run_streaming("claude", &arg_refs, &wd, Some(context), cancel, |is_err, line| {
                 if !is_err {
                     push_line(&mut ui.cur().review_output, line);
                     ui.tick();
                 }
-            },
-        )
-        .await?;
-        if !out.ok {
-            return Err(format!("Claude (review) lỗi: {}", out.detail()));
+            })
+            .await?;
+            if out.ok {
+                ui.cur().resumed = true;
+                review = Some((true, out.stdout.clone(), claude_usage(&sid).minus(before)));
+            } else {
+                // không resume được: làm lại review đầy đủ ở phiên mới
+                ui.cur().review_output.clear();
+            }
         }
-        let review = if out.stdout.is_empty() {
+
+        if review.is_none() {
+            let sid = uuid::Uuid::new_v4().to_string();
+            let plan_section = if plan.trim().is_empty() {
+                String::new()
+            } else {
+                format!("# Kế hoạch đã duyệt\n{plan}\n\n")
+            };
+            let context = format!(
+                "# Task\n{task}\n\n{plan_section}# Kiểm tra tự động\n{verify_note}\n\n# Vòng\n{r}/{max}\n\n\
+# File thay đổi (so với {base_short})\n{files}\n\n# Git diff\n```diff\n{diff}\n```\n",
+                max = ui.s.max_rounds,
+                base_short = &base[..base.len().min(7)],
+                files = files.join("\n"),
+                diff = truncate_bytes(&diff, MAX_DIFF_BYTES),
+            );
+            let args = claude_args(opts, &sid, false, REVIEW_PROMPT);
+            let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+            let out = run_streaming("claude", &arg_refs, &wd, Some(context), cancel, |is_err, line| {
+                if !is_err {
+                    push_line(&mut ui.cur().review_output, line);
+                    ui.tick();
+                }
+            })
+            .await?;
+            if !out.ok {
+                return Err(format!("Claude (review) lỗi: {}", out.detail()));
+            }
+            review_session = Some(sid.clone());
+            review = Some((false, out.stdout.clone(), claude_usage(&sid)));
+        }
+
+        let (_, review_text, usage) = review.expect("review set");
+        let review_text = if review_text.is_empty() {
             ui.cur().review_output.clone()
         } else {
-            out.stdout.clone()
+            review_text
         };
-        let (lgtm, commit_msg) = parse_review(&review);
+        prev_tree = tree;
+        let (lgtm, commit_msg) = parse_review(&review_text);
         {
             let cur = ui.cur();
-            cur.review_output = review.clone();
+            cur.review_output = review_text.clone();
+            cur.review_tokens = Some(usage);
             cur.status = if lgtm { "lgtm" } else { "changes" }.into();
             cur.finished_at = Some(now());
         }
@@ -849,7 +1084,7 @@ async fn execute(ui: &mut Ui<'_>, opts: &RunOptions, cancel: &AtomicBool) -> Res
             ui.s.commit_message = Some(commit_msg.unwrap_or_else(|| fallback_commit_message(&task)));
             return finalize(ui, opts, cancel).await;
         }
-        feedback = review;
+        feedback = review_text;
     }
 
     ui.s.phase = "needs_attention".into();
@@ -967,6 +1202,21 @@ mod tests {
         assert!(!valid_branch("a b"));
         assert!(!valid_branch("a..b"));
         assert!(!valid_branch(""));
+    }
+
+    #[test]
+    fn codex_output_parsing() {
+        let out = "OpenAI Codex v0.177.4\nsession id: 01a2-xyz\n...\ntokens used\n26,428\n";
+        assert_eq!(parse_codex_tokens(out), Some(26428));
+        assert_eq!(parse_codex_session(out).as_deref(), Some("01a2-xyz"));
+        assert_eq!(parse_codex_tokens("không có"), None);
+    }
+
+    #[test]
+    fn usage_delta() {
+        let a = TokenUsage { input: 10, cache_read: 5, output: 3 };
+        let b = TokenUsage { input: 25, cache_read: 9, output: 4 };
+        assert_eq!(b.minus(a), TokenUsage { input: 15, cache_read: 4, output: 1 });
     }
 
     #[test]
