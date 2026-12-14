@@ -1,286 +1,226 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import { check, Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
-import { ArrowDownCircle, Minus, Pin, PinOff, RefreshCw } from "lucide-react";
+import { ArrowDownCircle, Gauge, History, Settings2, Workflow } from "lucide-react";
 import { OrchestratorState, QuotaSnapshot } from "./types/quota";
-import { ProviderCard } from "./components/ProviderCard";
-import { DualAiPanel } from "./components/DualAiPanel";
+import { Logo } from "./components/Logo";
+import { useSettings } from "./lib/settings";
+import { PipelineView } from "./views/PipelineView";
+import { QuotasView } from "./views/QuotasView";
+import { HistoryView } from "./views/HistoryView";
+import { SettingsView } from "./views/SettingsView";
+import { OUTCOME_META } from "./lib/format";
 
-function formatUpdatedAt(unixSec: number | null): string {
-  if (!unixSec) return "Never";
-  return new Date(unixSec * 1000).toLocaleTimeString([], {
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
+export type View = "pipeline" | "quotas" | "history" | "settings";
 
-function LoadingSkeleton() {
+export const IDLE_STATE: OrchestratorState = {
+  id: "",
+  running: false,
+  phase: "idle",
+  outcome: "idle",
+  task: "",
+  workdir: "",
+  branch: "",
+  baseSha: "",
+  pushBranch: "main",
+  verifyCmd: "",
+  maxRounds: 8,
+  round: 0,
+  planOutput: "",
+  rounds: [],
+  diffOutput: "",
+  changedFiles: [],
+  commitSha: null,
+  commitMessage: null,
+  pushOutput: "",
+  error: null,
+  startedAt: 0,
+  finishedAt: null,
+};
+
+const NAV: { key: View; label: string; icon: typeof Workflow }[] = [
+  { key: "pipeline", label: "Pipeline", icon: Workflow },
+  { key: "quotas", label: "Quota", icon: Gauge },
+  { key: "history", label: "Lịch sử", icon: History },
+  { key: "settings", label: "Cài đặt", icon: Settings2 },
+];
+
+function MiniQuota({ snap }: { snap: QuotaSnapshot }) {
+  const name = snap.provider === "claude" ? "Claude" : "Codex";
+  const ok = snap.status.kind === "ok" && snap.session5h;
+  const used = ok ? Math.round(snap.session5h!.usedPercent) : null;
+  const tone =
+    used === null ? "bg-zinc-600" : used >= 85 ? "bg-rose-400" : used >= 60 ? "bg-amber-400" : "bg-emerald-400";
   return (
-    <div className="space-y-3">
-      {[0, 1].map((i) => (
-        <div
-          key={i}
-          className="animate-pulse rounded-xl bg-[#131722] p-4 ring-1 ring-white/[0.06]"
-        >
-          <div className="mb-4 flex items-center justify-between">
-            <div className="flex items-center gap-2.5">
-              <div className="h-7 w-7 rounded-lg bg-white/[0.06]" />
-              <div className="h-4 w-16 rounded bg-white/[0.06]" />
-            </div>
-            <div className="h-3 w-12 rounded bg-white/[0.06]" />
-          </div>
-          <div className="space-y-3">
-            <div className="h-6 rounded bg-white/[0.04]" />
-            <div className="h-6 rounded bg-white/[0.04]" />
-          </div>
-        </div>
-      ))}
+    <div className="space-y-1">
+      <div className="flex items-center justify-between text-[11px]">
+        <span className="text-zinc-400">{name} · 5g</span>
+        <span className="tabular-nums text-zinc-300">{used === null ? "—" : `${100 - used}% còn`}</span>
+      </div>
+      <div className="h-1 overflow-hidden rounded-full bg-white/[0.07]">
+        <div className={`h-full rounded-full ${tone} transition-all duration-700`} style={{ width: `${used ?? 0}%` }} />
+      </div>
     </div>
   );
 }
 
-const INITIAL_ORCH: OrchestratorState = {
-  running: false,
-  phase: "idle",
-  round: 0,
-  maxRounds: 2,
-  planOutput: "",
-  codeOutput: "",
-  reviewOutput: "",
-  diffOutput: "",
-  changedFiles: [],
-  error: null,
-};
-
 export function App() {
-  const [tab, setTab] = useState<"quotas" | "dualai">("quotas");
+  const [view, setView] = useState<View>("pipeline");
   const [snapshots, setSnapshots] = useState<QuotaSnapshot[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loadingQuotas, setLoadingQuotas] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [pinned, setPinned] = useState(false);
-  const [orchState, setOrchState] = useState<OrchestratorState>(INITIAL_ORCH);
+  const [live, setLive] = useState<OrchestratorState>(IDLE_STATE);
+  const [viewing, setViewing] = useState<OrchestratorState | null>(null);
   const [pendingUpdate, setPendingUpdate] = useState<Update | null>(null);
-  const [updating, setUpdating] = useState(false);
-  const [updateProgress, setUpdateProgress] = useState<string>("");
+  const [updateLabel, setUpdateLabel] = useState("");
+  const { settings, update, rememberWorkdir } = useSettings();
 
   const fetchQuotas = useCallback(async (forceApi: boolean) => {
     setRefreshing(true);
     try {
-      const data = await invoke<QuotaSnapshot[]>("get_quotas", { forceApi });
-      setSnapshots(data);
+      setSnapshots(await invoke<QuotaSnapshot[]>("get_quotas", { forceApi }));
     } catch (err) {
-      console.error("Failed to fetch quotas:", err);
+      console.error(err);
     } finally {
-      setLoading(false);
+      setLoadingQuotas(false);
       setRefreshing(false);
     }
   }, []);
 
-  const checkForUpdate = useCallback(async () => {
-    try {
-      const update = await check();
-      if (update?.available) {
-        setPendingUpdate(update);
-      }
-    } catch {
-      // Ignore network/no-release errors silently
-    }
-  }, []);
+  useEffect(() => {
+    fetchQuotas(false);
+    invoke<OrchestratorState>("get_current_run").then((s) => s.id && setLive(s)).catch(() => {});
+    check()
+      .then((u) => u?.available && setPendingUpdate(u))
+      .catch(() => {});
+
+    const a = listen<QuotaSnapshot[]>("quota-updated", (e) => {
+      setSnapshots(e.payload);
+      setLoadingQuotas(false);
+    });
+    const b = listen<OrchestratorState>("orchestrator-update", (e) => setLive(e.payload));
+    return () => {
+      a.then((u) => u());
+      b.then((u) => u());
+    };
+  }, [fetchQuotas]);
 
   const installUpdate = async () => {
-    if (!pendingUpdate || updating) return;
-    setUpdating(true);
-    setUpdateProgress("Downloading...");
+    if (!pendingUpdate) return;
+    setUpdateLabel("Đang tải…");
     try {
-      let downloaded = 0;
-      let total = 0;
-      await pendingUpdate.downloadAndInstall((event) => {
-        if (event.event === "Started") {
-          total = event.data.contentLength ?? 0;
-        } else if (event.event === "Progress") {
-          downloaded += event.data.chunkLength;
-          if (total > 0) {
-            const pct = Math.min(100, Math.round((downloaded / total) * 100));
-            setUpdateProgress(`${pct}%`);
-          }
-        } else if (event.event === "Finished") {
-          setUpdateProgress("Restarting...");
-        }
+      await pendingUpdate.downloadAndInstall((ev) => {
+        if (ev.event === "Finished") setUpdateLabel("Khởi động lại…");
       });
       await relaunch();
     } catch (err) {
-      console.error("Update failed:", err);
-      setUpdating(false);
-      setUpdateProgress("");
+      console.error(err);
+      setUpdateLabel("");
     }
   };
 
-  const togglePin = async () => {
-    const next = !pinned;
-    setPinned(next);
-    try {
-      await invoke("set_pinned", { pinned: next });
-    } catch (err) {
-      console.error("Failed to toggle pin:", err);
-    }
+  const openRun = (run: OrchestratorState) => {
+    setViewing(run);
+    setView("pipeline");
   };
 
-  useEffect(() => {
-    fetchQuotas(false);
-    checkForUpdate();
-
-    const unlistenQuota = listen<QuotaSnapshot[]>("quota-updated", (event) => {
-      setSnapshots(event.payload);
-      setLoading(false);
-    });
-
-    const unlistenOrch = listen<OrchestratorState>(
-      "orchestrator-update",
-      (event) => {
-        setOrchState(event.payload);
-      }
-    );
-
-    return () => {
-      unlistenQuota.then((u) => u());
-      unlistenOrch.then((u) => u());
-    };
-  }, [fetchQuotas, checkForUpdate]);
-
-  const lastUpdated =
-    snapshots.length > 0
-      ? Math.max(...snapshots.map((s) => s.updatedAt))
-      : null;
+  const liveMeta = OUTCOME_META[live.running ? "running" : live.outcome] ?? OUTCOME_META.idle;
 
   return (
-    <div className="flex h-full w-full flex-col overflow-hidden rounded-2xl bg-[#0B0D12] text-zinc-100 ring-1 ring-white/[0.1] shadow-2xl">
-      <header
-        data-tauri-drag-region
-        className="flex cursor-grab items-center justify-between border-b border-white/[0.06] px-4 py-2.5 active:cursor-grabbing"
-      >
-        <div data-tauri-drag-region className="flex items-center gap-3">
-          <div data-tauri-drag-region className="flex items-center gap-2">
-            <div className="h-2 w-2 rounded-full bg-indigo-400 shadow-[0_0_8px_rgba(129,140,248,0.8)]" />
-            <h1
-              data-tauri-drag-region
-              className="text-[13px] font-semibold tracking-tight text-zinc-100"
-            >
-              QuotaFlow
-            </h1>
+    <div className="flex h-screen w-screen overflow-hidden bg-[#0A0B10] text-zinc-100">
+      {/* Sidebar */}
+      <aside className="flex w-[228px] shrink-0 flex-col border-r border-white/[0.06] bg-[#0D0F15]">
+        <div data-tauri-drag-region className="h-11 shrink-0" />
+        <div data-tauri-drag-region className="flex items-center gap-2.5 px-4 pb-5">
+          <Logo size={30} />
+          <div data-tauri-drag-region>
+            <div className="text-[14px] font-semibold tracking-tight">QuotaFlow</div>
+            <div className="text-[11px] text-zinc-500">Claude × Codex</div>
           </div>
+        </div>
 
-          <div className="flex rounded-lg bg-white/[0.04] p-0.5 ring-1 ring-white/[0.06]">
+        <nav className="space-y-0.5 px-2.5">
+          {NAV.map(({ key, label, icon: Icon }) => {
+            const active = view === key;
+            return (
+              <button
+                key={key}
+                onClick={() => {
+                  setView(key);
+                  if (key === "pipeline") setViewing(null);
+                }}
+                className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px] font-medium transition ${
+                  active ? "bg-white/[0.08] text-white" : "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
+                }`}
+              >
+                <Icon className="h-4 w-4" />
+                <span className="flex-1 text-left">{label}</span>
+                {key === "pipeline" && live.running && (
+                  <span className="h-2 w-2 animate-pulse rounded-full bg-indigo-400" />
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="mt-auto space-y-3 border-t border-white/[0.06] p-4">
+          {live.id && (
             <button
-              onClick={() => setTab("quotas")}
-              className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
-                tab === "quotas"
-                  ? "bg-white/[0.1] text-white"
-                  : "text-zinc-400 hover:text-zinc-200"
-              }`}
+              onClick={() => {
+                setViewing(null);
+                setView("pipeline");
+              }}
+              className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[11px] font-medium ring-1 ${liveMeta.tone}`}
             >
-              Quotas
+              <span className={`h-1.5 w-1.5 rounded-full ${liveMeta.dot}`} />
+              <span className="truncate">
+                {liveMeta.label}
+                {live.running && live.round > 0 ? ` · vòng ${live.round}` : ""}
+              </span>
             </button>
+          )}
+          {snapshots.map((s) => (
+            <MiniQuota key={s.provider} snap={s} />
+          ))}
+          {pendingUpdate ? (
             <button
-              onClick={() => setTab("dualai")}
-              className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
-                tab === "dualai"
-                  ? "bg-white/[0.1] text-white"
-                  : "text-zinc-400 hover:text-zinc-200"
-              }`}
+              onClick={installUpdate}
+              className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-indigo-500 px-2 py-1.5 text-[11px] font-semibold text-white hover:bg-indigo-400"
             >
-              Dual-AI
-              {orchState.running && (
-                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-indigo-400" />
-              )}
+              <ArrowDownCircle className="h-3.5 w-3.5" />
+              {updateLabel || `Cập nhật v${pendingUpdate.version}`}
             </button>
-          </div>
+          ) : (
+            <div className="text-[10px] text-zinc-600">v0.2.0</div>
+          )}
         </div>
+      </aside>
 
-        <div className="flex items-center gap-1">
-          <button
-            onClick={togglePin}
-            title={pinned ? "Unpin (auto-hide on blur)" : "Pin window on top"}
-            className={`inline-flex h-7 w-7 items-center justify-center rounded-lg transition-colors ${
-              pinned
-                ? "bg-indigo-500/20 text-indigo-300 ring-1 ring-indigo-400/30"
-                : "text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200"
-            }`}
-          >
-            {pinned ? (
-              <Pin className="h-3.5 w-3.5" />
-            ) : (
-              <PinOff className="h-3.5 w-3.5" />
-            )}
-          </button>
-
-          <button
-            onClick={() => fetchQuotas(true)}
-            disabled={refreshing}
-            title="Sync quotas now"
-            className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/[0.06] hover:text-zinc-200 disabled:opacity-40"
-          >
-            <RefreshCw
-              className={`h-3.5 w-3.5 ${refreshing ? "animate-spin text-indigo-400" : ""}`}
-            />
-          </button>
-
-          <button
-            onClick={() => getCurrentWindow().hide()}
-            title="Minimize to tray"
-            className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/[0.06] hover:text-zinc-200"
-          >
-            <Minus className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      </header>
-
-      {pendingUpdate && (
-        <div className="flex items-center justify-between border-b border-indigo-500/20 bg-indigo-500/10 px-4 py-1.5 text-[11px]">
-          <span className="font-medium text-indigo-200">
-            Update v{pendingUpdate.version} ready
-          </span>
-          <button
-            onClick={installUpdate}
-            disabled={updating}
-            className="inline-flex items-center gap-1 rounded-md bg-indigo-500 px-2 py-0.5 text-[10px] font-semibold text-white transition hover:bg-indigo-400 disabled:opacity-60"
-          >
-            <ArrowDownCircle className="h-3 w-3" />
-            {updating ? updateProgress : "Install & Restart"}
-          </button>
-        </div>
-      )}
-
-      <main className="flex-1 overflow-y-auto p-3.5">
-        {tab === "quotas" ? (
-          <div className="space-y-3">
-            {loading ? (
-              <LoadingSkeleton />
-            ) : (
-              snapshots.map((snap, idx) => (
-                <ProviderCard key={snap.provider} snapshot={snap} index={idx} />
-              ))
-            )}
-          </div>
-        ) : (
-          <DualAiPanel state={orchState} />
+      {/* Main */}
+      <main className="flex min-w-0 flex-1 flex-col">
+        {view === "pipeline" && (
+          <PipelineView
+            live={live}
+            viewing={viewing}
+            onExitViewing={() => setViewing(null)}
+            settings={settings}
+            rememberWorkdir={rememberWorkdir}
+            onOpenSettings={() => setView("settings")}
+          />
         )}
+        {view === "quotas" && (
+          <QuotasView
+            snapshots={snapshots}
+            loading={loadingQuotas}
+            refreshing={refreshing}
+            onRefresh={() => fetchQuotas(true)}
+          />
+        )}
+        {view === "history" && <HistoryView onOpen={openRun} liveId={live.running ? live.id : ""} />}
+        {view === "settings" && <SettingsView settings={settings} update={update} />}
       </main>
-
-      <footer className="flex items-center justify-between border-t border-white/[0.06] px-4 py-2 text-[11px] text-zinc-500">
-        <span className="tabular-nums">
-          Last synced {formatUpdatedAt(lastUpdated)}
-        </span>
-        <button
-          onClick={checkForUpdate}
-          className="text-zinc-500 transition hover:text-zinc-300"
-          title="Check for updates"
-        >
-          v0.1.0 · {pinned ? "Pinned" : "Auto-hide"}
-        </button>
-      </footer>
     </div>
   );
 }

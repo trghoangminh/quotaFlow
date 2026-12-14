@@ -1,8 +1,10 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capability for the main QuotaFlow tray popup window",
-  "windows": ["main"],
+  "description": "Quy\u1ec1n cho c\u1eeda s\u1ed5 ch\u00ednh QuotaFlow",
+  "windows": [
+    "main"
+  ],
   "permissions": [
     "core:default",
     "core:event:default",
@@ -11,6 +13,7 @@
     "core:window:allow-start-dragging",
     "notification:default",
     "updater:default",
-    "process:default"
+    "process:default",
+    "dialog:allow-open"
   ]
 }

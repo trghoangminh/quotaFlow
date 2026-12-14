@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#232A52"/>
+      <stop offset="0.55" stop-color="#121530"/>
+      <stop offset="1" stop-color="#090A16"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.42" r="0.6">
+      <stop offset="0" stop-color="#6D74FF" stop-opacity="0.38"/>
+      <stop offset="1" stop-color="#6D74FF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="warm" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#FFB27A"/>
+      <stop offset="1" stop-color="#F0645A"/>
+    </linearGradient>
+    <linearGradient id="cool" x1="1" y1="0" x2="0" y2="0">
+      <stop offset="0" stop-color="#5EEAD4"/>
+      <stop offset="1" stop-color="#3B82F6"/>
+    </linearGradient>
+    <linearGradient id="core" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#C7CBFF"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0.03"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg)"/>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#glow)"/>
+  <rect x="101.5" y="101.5" width="821" height="821" rx="184.5" fill="none" stroke="url(#rim)" stroke-width="3"/>
+  <path d="M 292.8 449.2 A 228 228 0 0 1 701.0 384.5" fill="none" stroke="url(#warm)" stroke-width="64" stroke-linecap="round"/>
+  <path d="M 742.5 445.9 L 749.5 351.8 L 652.5 417.2 Z" fill="#F0645A" stroke="#F0645A" stroke-width="10" stroke-linejoin="round"/>
+  <path d="M 731.2 574.8 A 228 228 0 0 1 323.0 639.5" fill="none" stroke="url(#cool)" stroke-width="64" stroke-linecap="round"/>
+  <path d="M 281.5 578.1 L 274.5 672.2 L 371.5 606.8 Z" fill="#3B82F6" stroke="#3B82F6" stroke-width="10" stroke-linejoin="round"/>
+  <circle cx="512" cy="512" r="96" fill="url(#core)"/>
+  <path d="M 466 514 L 500 548 L 562 480" fill="none" stroke="#2B2F6B" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

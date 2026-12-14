@@ -6,15 +6,15 @@ interface CountdownProps {
 
 function formatRemaining(targetSec: number): string {
   const diff = Math.max(0, targetSec - Math.floor(Date.now() / 1000));
-  if (diff === 0) return "Resetting soon";
+  if (diff === 0) return "Sắp làm mới";
 
   const days = Math.floor(diff / 86400);
   const hours = Math.floor((diff % 86400) / 3600);
   const minutes = Math.floor((diff % 3600) / 60);
 
-  if (days > 0) return `Resets in ${days}d ${hours}h`;
-  if (hours > 0) return `Resets in ${hours}h ${minutes}m`;
-  return `Resets in ${minutes}m`;
+  if (days > 0) return `Làm mới sau ${days}n ${hours}g`;
+  if (hours > 0) return `Làm mới sau ${hours}g ${minutes}p`;
+  return `Làm mới sau ${minutes}p`;
 }
 
 export function Countdown({ resetsAt }: CountdownProps) {

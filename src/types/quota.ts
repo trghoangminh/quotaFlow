@@ -22,21 +22,89 @@ export interface QuotaSnapshot {
 
 export type OrchestratorPhase =
   | "idle"
+  | "preflight"
   | "plan"
   | "code"
+  | "verify"
   | "review"
+  | "commit"
+  | "push"
   | "done"
-  | "error";
+  | "needs_attention"
+  | "error"
+  | "cancelled";
+
+export type RunOutcome =
+  | "idle"
+  | "running"
+  | "pushed"
+  | "committed"
+  | "approved"
+  | "needs_attention"
+  | "error"
+  | "cancelled";
+
+export type RoundStatus =
+  | "code"
+  | "verify"
+  | "review"
+  | "lgtm"
+  | "changes"
+  | "verify_failed"
+  | "no_changes";
+
+export interface RoundState {
+  index: number;
+  status: RoundStatus;
+  codeOutput: string;
+  verifyOutput: string;
+  reviewOutput: string;
+  changedFiles: string[];
+  diffStat: string;
+  startedAt: number;
+  finishedAt: number | null;
+}
 
 export interface OrchestratorState {
+  id: string;
   running: boolean;
   phase: OrchestratorPhase;
-  round: number;
+  outcome: RunOutcome;
+  task: string;
+  workdir: string;
+  branch: string;
+  baseSha: string;
+  pushBranch: string;
+  verifyCmd: string;
   maxRounds: number;
+  round: number;
   planOutput: string;
-  codeOutput: string;
-  reviewOutput: string;
+  rounds: RoundState[];
   diffOutput: string;
   changedFiles: string[];
+  commitSha: string | null;
+  commitMessage: string | null;
+  pushOutput: string;
   error: string | null;
+  startedAt: number;
+  finishedAt: number | null;
+}
+
+export interface RunSummary {
+  id: string;
+  task: string;
+  workdir: string;
+  outcome: RunOutcome;
+  rounds: number;
+  commitSha: string | null;
+  startedAt: number;
+  finishedAt: number | null;
+}
+
+export interface RunOptions {
+  maxRounds: number;
+  verifyCmd: string;
+  autoCommit: boolean;
+  autoPush: boolean;
+  pushBranch: string;
 }

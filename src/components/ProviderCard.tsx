@@ -51,7 +51,7 @@ function WindowSection({
       <div className="space-y-1.5">
         <div className="flex items-center justify-between text-xs text-zinc-500">
           <span>{title}</span>
-          <span>No data</span>
+          <span>Chưa có dữ liệu</span>
         </div>
         <ProgressBar usedPercent={0} height={primary ? "md" : "sm"} />
       </div>
@@ -88,10 +88,10 @@ function WindowSection({
           <span
             className={`${primary ? "text-sm font-semibold" : "text-xs font-semibold"} ${leftColor}`}
           >
-            {left.toFixed(0)}% left
+            {left.toFixed(0)}% còn
           </span>
           <span className="text-[10px] text-zinc-500">
-            ({used.toFixed(0)}% used)
+            ({used.toFixed(0)}% đã dùng)
           </span>
         </div>
       </div>
@@ -111,25 +111,25 @@ export function ProviderCard({ snapshot, index }: ProviderCardProps) {
         return (
           <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-emerald-400">
             <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-            {snapshot.source === "local_log" ? "Local" : "Live"}
+            {snapshot.source === "local_log" ? "Cục bộ" : "Trực tiếp"}
           </span>
         );
       case "notLoggedIn":
         return (
           <span className="text-[11px] font-medium text-zinc-500">
-            Not connected
+            Chưa kết nối
           </span>
         );
       case "tokenExpired":
         return (
           <span className="text-[11px] font-medium text-amber-400">
-            Session expired
+            Phiên hết hạn
           </span>
         );
       case "rateLimited":
         return (
           <span className="text-[11px] font-medium text-amber-400">
-            Rate limited
+            Bị giới hạn
           </span>
         );
       case "error":
@@ -152,7 +152,7 @@ export function ProviderCard({ snapshot, index }: ProviderCardProps) {
   return (
     <section
       style={{ animationDelay: `${index * 70}ms` }}
-      className="animate-card-in rounded-xl bg-[#131722] p-4 ring-1 ring-white/[0.06] transition-colors hover:ring-white/[0.12]"
+      className="animate-card-in rounded-xl bg-[#12141C] p-4 ring-1 ring-white/[0.06] transition-colors hover:ring-white/[0.12]"
     >
       <div className="mb-3.5 flex items-center justify-between">
         <div className="flex items-center gap-2.5">
@@ -176,19 +176,19 @@ export function ProviderCard({ snapshot, index }: ProviderCardProps) {
           <Terminal className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
           <span>
             {isClaude
-              ? "Run `claude` then `/login` in terminal to sync."
-              : "Run `codex` in terminal to sign in."}
+              ? "Chạy `claude` rồi `/login` trong terminal để đồng bộ."
+              : "Chạy `codex login` trong terminal để đăng nhập."}
           </span>
         </div>
       ) : (
         <div className="space-y-3">
           <WindowSection
-            title="5-Hour Window"
+            title="Cửa sổ 5 giờ"
             window={snapshot.session5h}
             primary
           />
           <div className="h-px bg-white/[0.05]" />
-          <WindowSection title="7-Day Weekly" window={snapshot.weekly7d} />
+          <WindowSection title="Tuần (7 ngày)" window={snapshot.weekly7d} />
         </div>
       )}
     </section>

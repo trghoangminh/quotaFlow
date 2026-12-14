@@ -5,12 +5,12 @@ mod tray;
 mod watcher;
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 use std::time::Duration;
 
 use reqwest::Client;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 use tauri_plugin_notification::NotificationExt;
 
 use crate::models::{ProviderStatus, QuotaSnapshot};
@@ -20,14 +20,17 @@ pub struct AppState {
     pub client: Client,
     pub snapshots: Mutex<Vec<QuotaSnapshot>>,
     pub alerted_keys: Mutex<HashSet<String>>,
-    pub pinned: AtomicBool,
     pub orchestrator_running: AtomicBool,
     pub orchestrator_cancel: AtomicBool,
+    pub current_run: Mutex<orchestrator::OrchestratorState>,
 }
 
-#[tauri::command]
-fn set_pinned(pinned: bool, state: State<'_, AppState>) {
-    state.pinned.store(pinned, Ordering::Relaxed);
+pub fn show_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
 }
 
 #[tauri::command]
@@ -123,17 +126,15 @@ fn check_threshold_alerts(app: &AppHandle, state: &AppState, snapshots: &[QuotaS
 pub fn run() {
     let client = Client::builder()
         .timeout(Duration::from_secs(12))
-        .user_agent("QuotaFlow/0.1.0")
+        .user_agent(concat!("QuotaFlow/", env!("CARGO_PKG_VERSION")))
         .build()
         .expect("Failed to build HTTP client");
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.show();
-                let _ = win.set_focus();
-            }
+            show_main_window(app);
         }))
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -141,9 +142,9 @@ pub fn run() {
             client,
             snapshots: Mutex::new(Vec::new()),
             alerted_keys: Mutex::new(HashSet::new()),
-            pinned: AtomicBool::new(false),
             orchestrator_running: AtomicBool::new(false),
             orchestrator_cancel: AtomicBool::new(false),
+            current_run: Mutex::new(orchestrator::OrchestratorState::idle()),
         })
         .setup(|app| {
             tray::setup_tray(app.handle())?;
@@ -162,12 +163,31 @@ pub fn run() {
 
             Ok(())
         })
+        .on_window_event(|window, event| {
+            // Đóng cửa sổ = ẩn đi, app vẫn chạy (theo dõi quota, phiên Dual-AI đang chạy)
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             get_quotas,
-            set_pinned,
             orchestrator::run_dual_ai,
-            orchestrator::cancel_dual_ai
+            orchestrator::cancel_dual_ai,
+            orchestrator::get_current_run,
+            orchestrator::list_runs,
+            orchestrator::get_run,
+            orchestrator::delete_run
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running QuotaFlow");
+        .build(tauri::generate_context!())
+        .expect("error while building QuotaFlow")
+        .run(|app, event| {
+            // Bấm icon trên Dock khi cửa sổ đang ẩn -> mở lại
+            #[cfg(target_os = "macos")]
+            if let RunEvent::Reopen { .. } = event {
+                show_main_window(app);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (app, event);
+        });
 }

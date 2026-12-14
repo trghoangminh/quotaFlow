@@ -1,383 +1,978 @@
-use std::path::Path;
+//! Vòng Dual-AI: Claude lập kế hoạch → Codex code → (lệnh kiểm tra) → Claude review
+//! → nếu chưa đạt thì đưa feedback lại cho Codex, lặp đến khi Claude duyệt (LGTM)
+//! hoặc chạm giới hạn an toàn → commit → push.
+
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tauri_plugin_notification::NotificationExt;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::mpsc;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OrchestratorState {
-    pub running: bool,
-    pub phase: String, // "idle" | "plan" | "code" | "review" | "done" | "error"
-    pub round: u8,
+const CANCELLED: &str = "Đã huỷ theo yêu cầu";
+/// Giới hạn kích thước diff gửi cho reviewer (byte).
+const MAX_DIFF_BYTES: usize = 160_000;
+/// Giới hạn mỗi luồng output giữ trong bộ nhớ/UI (byte).
+const MAX_LOG_BYTES: usize = 400_000;
+
+// ---------------------------------------------------------------------------
+// Kiểu dữ liệu gửi cho giao diện và lưu lịch sử
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RunOptions {
+    /// Giới hạn an toàn số vòng code→review (vòng lặp dừng sớm khi reviewer duyệt).
     pub max_rounds: u8,
-    pub plan_output: String,
-    pub code_output: String,
-    pub review_output: String,
-    pub diff_output: String,
-    pub changed_files: Vec<String>,
-    pub error: Option<String>,
+    /// Lệnh kiểm tra chạy sau mỗi lượt code (vd: `make lint test`). Rỗng = bỏ qua.
+    pub verify_cmd: String,
+    pub auto_commit: bool,
+    pub auto_push: bool,
+    pub push_branch: String,
 }
 
-impl Default for OrchestratorState {
+impl Default for RunOptions {
     fn default() -> Self {
         Self {
-            running: false,
-            phase: "idle".into(),
-            round: 0,
-            max_rounds: 2,
-            plan_output: String::new(),
-            code_output: String::new(),
-            review_output: String::new(),
-            diff_output: String::new(),
-            changed_files: Vec::new(),
-            error: None,
+            max_rounds: 8,
+            verify_cmd: String::new(),
+            auto_commit: true,
+            auto_push: true,
+            push_branch: "main".into(),
         }
     }
 }
 
-fn emit_state(app: &AppHandle, state: &OrchestratorState) {
-    let _ = app.emit("orchestrator-update", state);
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RoundState {
+    pub index: u8,
+    /// code | verify | review | lgtm | changes | verify_failed | no_changes
+    pub status: String,
+    pub code_output: String,
+    pub verify_output: String,
+    pub review_output: String,
+    pub changed_files: Vec<String>,
+    pub diff_stat: String,
+    pub started_at: i64,
+    pub finished_at: Option<i64>,
 }
 
-fn build_cli_command(program: &str, args: &[&str], workdir: &str) -> Command {
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OrchestratorState {
+    pub id: String,
+    pub running: bool,
+    /// idle | preflight | plan | code | verify | review | commit | push
+    /// | done | needs_attention | error | cancelled
+    pub phase: String,
+    /// running | pushed | committed | approved | needs_attention | error | cancelled
+    pub outcome: String,
+    pub task: String,
+    pub workdir: String,
+    pub branch: String,
+    pub base_sha: String,
+    pub push_branch: String,
+    pub verify_cmd: String,
+    pub max_rounds: u8,
+    pub round: u8,
+    pub plan_output: String,
+    pub rounds: Vec<RoundState>,
+    pub diff_output: String,
+    pub changed_files: Vec<String>,
+    pub commit_sha: Option<String>,
+    pub commit_message: Option<String>,
+    pub push_output: String,
+    pub error: Option<String>,
+    pub started_at: i64,
+    pub finished_at: Option<i64>,
+}
+
+impl OrchestratorState {
+    pub fn idle() -> Self {
+        Self {
+            phase: "idle".into(),
+            outcome: "idle".into(),
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunSummary {
+    pub id: String,
+    pub task: String,
+    pub workdir: String,
+    pub outcome: String,
+    pub rounds: usize,
+    pub commit_sha: Option<String>,
+    pub started_at: i64,
+    pub finished_at: Option<i64>,
+}
+
+// ---------------------------------------------------------------------------
+// Đẩy trạng thái lên giao diện (có giới hạn tần suất)
+// ---------------------------------------------------------------------------
+
+struct Ui<'a> {
+    app: &'a AppHandle,
+    s: OrchestratorState,
+    last: Instant,
+}
+
+impl<'a> Ui<'a> {
+    fn new(app: &'a AppHandle, s: OrchestratorState) -> Self {
+        Self {
+            app,
+            s,
+            last: Instant::now(),
+        }
+    }
+
+    fn emit(&mut self) {
+        self.last = Instant::now();
+        if let Ok(mut guard) = self.app.state::<crate::AppState>().current_run.lock() {
+            *guard = self.s.clone();
+        }
+        let _ = self.app.emit("orchestrator-update", &self.s);
+    }
+
+    fn tick(&mut self) {
+        if self.last.elapsed() >= Duration::from_millis(150) {
+            self.emit();
+        }
+    }
+
+    fn set_phase(&mut self, phase: &str) {
+        self.s.phase = phase.into();
+        self.emit();
+    }
+
+    fn cur(&mut self) -> &mut RoundState {
+        if self.s.rounds.is_empty() {
+            self.s.rounds.push(RoundState::default());
+        }
+        self.s.rounds.last_mut().expect("round exists")
+    }
+}
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+fn push_line(buf: &mut String, line: &str) {
+    if buf.len() > MAX_LOG_BYTES {
+        return;
+    }
+    if !buf.is_empty() {
+        buf.push('\n');
+    }
+    buf.push_str(line);
+    if buf.len() > MAX_LOG_BYTES {
+        buf.push_str("\n…[log quá dài, phần sau bị ẩn]");
+    }
+}
+
+fn truncate_bytes(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n\n…[đã cắt bớt {} byte]", &s[..end], s.len() - end)
+}
+
+fn tail_lines(s: &str, n: usize) -> String {
+    let lines: Vec<&str> = s.lines().collect();
+    let start = lines.len().saturating_sub(n);
+    lines[start..].join("\n")
+}
+
+// ---------------------------------------------------------------------------
+// Chạy tiến trình con
+// ---------------------------------------------------------------------------
+
+fn extra_path() -> String {
+    let mut dirs: Vec<String> = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        dirs.push(home.join(".local/bin").display().to_string());
+        dirs.push(home.join(".cargo/bin").display().to_string());
+    }
+    dirs.push("/opt/homebrew/bin".into());
+    dirs.push("/usr/local/bin".into());
+    let current = std::env::var("PATH").unwrap_or_default();
+    format!("{}:{current}", dirs.join(":"))
+}
+
+fn build_command(program: &str, args: &[&str], workdir: &str) -> Command {
     #[cfg(target_os = "windows")]
-    {
+    let mut cmd = {
         let bin = match program {
             "claude" => "claude.cmd",
             "codex" => "codex.cmd",
             other => other,
         };
-        let mut cmd = Command::new("cmd");
-        let mut full_args = vec!["/c", bin];
-        full_args.extend_from_slice(args);
-        cmd.args(&full_args).current_dir(workdir);
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        cmd
-    }
+        let mut c = Command::new("cmd");
+        let mut full = vec!["/c", bin];
+        full.extend_from_slice(args);
+        c.args(&full);
+        c.creation_flags(CREATE_NO_WINDOW);
+        c
+    };
 
     #[cfg(not(target_os = "windows"))]
-    {
-        let mut cmd = Command::new(program);
-        cmd.args(args).current_dir(workdir);
-        let current_path = std::env::var("PATH").unwrap_or_default();
-        cmd.env(
-            "PATH",
-            format!("/opt/homebrew/bin:/usr/local/bin:{current_path}"),
-        );
-        cmd
+    let mut cmd = {
+        let mut c = Command::new(program);
+        c.args(args);
+        c.env("PATH", extra_path());
+        c
+    };
+
+    cmd.current_dir(workdir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("NO_COLOR", "1")
+        .kill_on_drop(true);
+    cmd
+}
+
+struct CmdOut {
+    ok: bool,
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl CmdOut {
+    fn detail(&self) -> String {
+        let s = if self.stderr.trim().is_empty() {
+            &self.stdout
+        } else {
+            &self.stderr
+        };
+        tail_lines(s.trim(), 30)
     }
 }
 
-async fn run_cmd_streaming<F>(
+async fn pump<R: AsyncRead + Unpin>(reader: R, is_err: bool, tx: mpsc::UnboundedSender<(bool, String)>) {
+    let mut br = BufReader::new(reader);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match br.read_until(b'\n', &mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&buf)
+                    .trim_end_matches(['\n', '\r'])
+                    .to_string();
+                if tx.send((is_err, line)).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Chạy lệnh, stream từng dòng (stdout lẫn stderr) qua `on_line`.
+/// Trả Err chỉ khi không khởi chạy được hoặc bị huỷ; mã thoát khác 0 nằm trong `CmdOut.ok`.
+async fn run_streaming<F>(
     program: &str,
     args: &[&str],
     workdir: &str,
-    stdin_data: Option<&str>,
-    cancel_flag: &AtomicBool,
+    stdin_data: Option<String>,
+    cancel: &AtomicBool,
     mut on_line: F,
-) -> Result<String, String>
+) -> Result<CmdOut, String>
 where
-    F: FnMut(&str),
+    F: FnMut(bool, &str),
 {
-    let mut cmd = build_cli_command(program, args, workdir);
+    let mut cmd = build_command(program, args, workdir);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-
-    if stdin_data.is_some() {
-        cmd.stdin(Stdio::piped());
+    cmd.stdin(if stdin_data.is_some() {
+        Stdio::piped()
     } else {
-        cmd.stdin(Stdio::null());
-    }
+        Stdio::null()
+    });
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("Failed to spawn {program}: {e}"))?;
+        .map_err(|e| format!("Không chạy được `{program}`: {e}. Đã cài và có trong PATH chưa?"))?;
 
-    if let Some(input) = stdin_data {
-        if let Some(mut stdin) = child.stdin.take() {
+    if let (Some(input), Some(mut stdin)) = (stdin_data, child.stdin.take()) {
+        tokio::spawn(async move {
             let _ = stdin.write_all(input.as_bytes()).await;
             let _ = stdin.shutdown().await;
-        }
+        });
     }
 
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    if let Some(out) = child.stdout.take() {
+        tokio::spawn(pump(out, false, tx.clone()));
+    }
+    if let Some(err) = child.stderr.take() {
+        tokio::spawn(pump(err, true, tx.clone()));
+    }
+    drop(tx);
 
-    let mut out_lines = Vec::new();
-    let mut err_lines = Vec::new();
-
-    let mut out_reader = stdout.map(|s| BufReader::new(s).lines());
-    let mut err_reader = stderr.map(|s| BufReader::new(s).lines());
-
+    let mut stdout = String::new();
+    let mut stderr = String::new();
     loop {
-        if cancel_flag.load(Ordering::SeqCst) {
-            let _ = child.kill().await;
-            return Err("Cancelled by user".into());
-        }
-
-        let mut any_open = false;
-
-        if let Some(reader) = out_reader.as_mut() {
-            any_open = true;
-            tokio::select! {
-                res = reader.next_line() => {
-                    match res {
-                        Ok(Some(line)) => {
-                            on_line(&line);
-                            out_lines.push(line);
-                        }
-                        _ => { out_reader = None; }
-                    }
+        tokio::select! {
+            msg = rx.recv() => match msg {
+                Some((is_err, line)) => {
+                    on_line(is_err, &line);
+                    push_line(if is_err { &mut stderr } else { &mut stdout }, &line);
                 }
-                _ = tokio::time::sleep(std::time::Duration::from_millis(120)) => {}
-            }
-        }
-
-        if let Some(reader) = err_reader.as_mut() {
-            any_open = true;
-            tokio::select! {
-                res = reader.next_line() => {
-                    match res {
-                        Ok(Some(line)) => {
-                            err_lines.push(line);
-                        }
-                        _ => { err_reader = None; }
-                    }
+                None => break,
+            },
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                if cancel.load(Ordering::SeqCst) {
+                    let _ = child.kill().await;
+                    return Err(CANCELLED.into());
                 }
-                _ = tokio::time::sleep(std::time::Duration::from_millis(40)) => {}
             }
-        }
-
-        if !any_open {
-            break;
         }
     }
 
     let status = child
         .wait()
         .await
-        .map_err(|e| format!("Failed waiting on {program}: {e}"))?;
-
-    let stdout_str = out_lines.join("\n").trim().to_string();
-    let stderr_str = err_lines.join("\n").trim().to_string();
-
-    if !status.success() {
-        let detail = if stderr_str.is_empty() {
-            stdout_str
-        } else {
-            stderr_str
-        };
-        return Err(format!("{program} exited with {status}: {detail}"));
-    }
-
-    Ok(if stdout_str.is_empty() {
-        stderr_str
-    } else {
-        stdout_str
+        .map_err(|e| format!("Lỗi khi chờ `{program}`: {e}"))?;
+    Ok(CmdOut {
+        ok: status.success(),
+        code: status.code(),
+        stdout: stdout.trim().to_string(),
+        stderr: stderr.trim().to_string(),
     })
 }
 
-async fn collect_git_state(workdir: &str, cancel_flag: &AtomicBool) -> (Vec<String>, String) {
-    let status = run_cmd_streaming("git", &["status", "--short"], workdir, None, cancel_flag, |_| {})
-        .await
-        .unwrap_or_default();
-
-    let files: Vec<String> = status
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
-        .collect();
-
-    let diff = run_cmd_streaming("git", &["diff"], workdir, None, cancel_flag, |_| {})
-        .await
-        .unwrap_or_default();
-
-    (files, diff)
+/// Lệnh git ngắn, không stream. Trả (thành công, stdout+stderr).
+async fn git_raw(workdir: &str, args: &[&str]) -> (bool, String) {
+    let mut cmd = build_command("git", args, workdir);
+    cmd.stdin(Stdio::null());
+    match cmd.output().await {
+        Ok(out) => {
+            let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+            let err = String::from_utf8_lossy(&out.stderr);
+            if !err.trim().is_empty() {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&err);
+            }
+            (out.status.success(), text.trim_end().to_string())
+        }
+        Err(e) => (false, format!("Không chạy được git: {e}")),
+    }
 }
+
+async fn git(workdir: &str, args: &[&str]) -> Result<String, String> {
+    let mut cmd = build_command("git", args, workdir);
+    cmd.stdin(Stdio::null());
+    let out = cmd
+        .output()
+        .await
+        .map_err(|e| format!("Không chạy được git: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+    } else {
+        Err(format!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+fn shell_invocation(cmd: &str) -> (&'static str, Vec<String>) {
+    #[cfg(target_os = "windows")]
+    {
+        ("cmd", vec!["/c".into(), cmd.into()])
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        // login shell để có PATH của người dùng (uv, make, pnpm, ...)
+        ("/bin/zsh", vec!["-lc".into(), cmd.into()])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Prompt
+// ---------------------------------------------------------------------------
+
+fn plan_prompt(task: &str) -> String {
+    format!(
+        "Bạn là người lập kế hoạch kỹ thuật cho repo hiện tại. Đọc code liên quan (và AGENTS.md / CLAUDE.md nếu có) rồi lập kế hoạch triển khai ngắn gọn, cụ thể cho task bên dưới.\n\
+Trả lời tiếng Việt, gồm:\n\
+1. Cách tiếp cận (hoặc nguyên nhân gốc nếu là bug)\n\
+2. Danh sách file cần sửa và thay đổi chính ở từng file\n\
+3. Edge case cần xử lý\n\
+4. Cách kiểm tra (lệnh test/lint cụ thể)\n\
+KHÔNG sửa file nào.\n\n\
+Task: {task}"
+    )
+}
+
+fn code_prompt(task: &str, plan: &str, round: u8, feedback: &str) -> String {
+    let rules = "Quy tắc: tuân thủ AGENTS.md nếu có. KHÔNG commit, KHÔNG push — để mọi thay đổi trong working tree. \
+Chạy test/lint phù hợp nếu làm được. Cuối cùng tóm tắt ngắn những gì đã đổi.";
+    if round == 1 {
+        format!("Triển khai task sau trong repo này theo kế hoạch đã duyệt.\n{rules}\n\n## Task\n{task}\n\n## Kế hoạch (Claude)\n{plan}")
+    } else {
+        format!(
+            "Đây là vòng sửa thứ {round}. Reviewer/kiểm tra tự động chưa duyệt thay đổi hiện có trong working tree. \
+Sửa ĐÚNG các điểm trong feedback, giữ nguyên phần đã đúng.\n{rules}\n\n## Task\n{task}\n\n## Kế hoạch (Claude)\n{plan}\n\n## Feedback cần xử lý\n{feedback}"
+        )
+    }
+}
+
+const REVIEW_PROMPT: &str = "Bạn là reviewer khó tính. Stdin chứa task, kế hoạch, kết quả kiểm tra và git diff (so với commit gốc) do Codex tạo. \
+Bạn được đọc file trong repo để đối chiếu. Đánh giá: đã làm đúng và đủ task chưa, bug, regression, edge case, vi phạm AGENTS.md/CLAUDE.md, rủi ro bảo mật.\n\
+ĐỊNH DẠNG BẮT BUỘC (tiếng Việt):\n\
+Dòng 1: đúng một trong hai `VERDICT: LGTM` hoặc `VERDICT: CHANGES`.\n\
+Nếu LGTM: dòng 2 là `COMMIT: <commit message ngắn kiểu Conventional Commits, tiếng Việt>`, sau đó tóm tắt 1-3 dòng.\n\
+Nếu CHANGES: liệt kê từng vấn đề cần sửa (file, vị trí, cách sửa). Chỉ nêu vấn đề thật ảnh hưởng tính đúng đắn/an toàn/yêu cầu task, không nêu sở thích phong cách.";
+
+fn parse_review(review: &str) -> (bool, Option<String>) {
+    let mut verdict: Option<bool> = None;
+    let mut commit: Option<String> = None;
+    for raw in review.lines() {
+        let line = raw.trim().trim_matches(|c| c == '*' || c == '`' || c == '#').trim();
+        let upper = line.to_uppercase();
+        if verdict.is_none() {
+            if let Some(rest) = upper.strip_prefix("VERDICT:") {
+                verdict = Some(rest.trim().starts_with("LGTM"));
+                continue;
+            }
+        }
+        if commit.is_none() && upper.starts_with("COMMIT:") {
+            let msg = line[7..].trim().trim_matches('`').trim();
+            if !msg.is_empty() {
+                commit = Some(msg.to_string());
+            }
+        }
+    }
+    let ok = verdict.unwrap_or_else(|| {
+        review
+            .trim_start()
+            .to_uppercase()
+            .starts_with("LGTM")
+    });
+    (ok, commit)
+}
+
+fn fallback_commit_message(task: &str) -> String {
+    let first = task.lines().next().unwrap_or("").trim();
+    let short: String = first.chars().take(64).collect();
+    format!("chore(qf): {short}")
+}
+
+fn valid_branch(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'))
+}
+
+// ---------------------------------------------------------------------------
+// Lệnh Tauri
+// ---------------------------------------------------------------------------
 
 #[tauri::command]
 pub async fn run_dual_ai(
     workdir: String,
     task: String,
-    auto_fix: Option<bool>,
+    options: Option<RunOptions>,
     app: AppHandle,
 ) -> Result<(), String> {
-    if task.trim().is_empty() {
-        return Err("Task prompt cannot be empty".into());
+    let task = task.trim().to_string();
+    if task.is_empty() {
+        return Err("Chưa nhập task".into());
     }
-    if !Path::new(&workdir).exists() {
-        return Err(format!("Directory does not exist: {workdir}"));
+    if !Path::new(&workdir).is_dir() {
+        return Err(format!("Thư mục không tồn tại: {workdir}"));
+    }
+    let mut opts = options.unwrap_or_default();
+    opts.max_rounds = opts.max_rounds.clamp(1, 20);
+    opts.push_branch = opts.push_branch.trim().to_string();
+    if opts.auto_push && !valid_branch(&opts.push_branch) {
+        return Err(format!("Tên nhánh push không hợp lệ: '{}'", opts.push_branch));
     }
 
-    let app_state = app.state::<crate::AppState>();
-    if app_state.orchestrator_running.swap(true, Ordering::SeqCst) {
-        return Err("Dual-AI pipeline is already running".into());
+    let state = app.state::<crate::AppState>();
+    if state.orchestrator_running.swap(true, Ordering::SeqCst) {
+        return Err("Đang có một phiên Dual-AI chạy".into());
     }
+    let cancel = &state.orchestrator_cancel;
+    cancel.store(false, Ordering::SeqCst);
 
-    let cancel_flag = &app_state.orchestrator_cancel;
-    cancel_flag.store(false, Ordering::SeqCst);
+    let mut ui = Ui::new(
+        &app,
+        OrchestratorState {
+            id: chrono::Local::now().format("%Y%m%d-%H%M%S").to_string(),
+            running: true,
+            phase: "preflight".into(),
+            outcome: "running".into(),
+            task,
+            workdir,
+            push_branch: opts.push_branch.clone(),
+            verify_cmd: opts.verify_cmd.trim().to_string(),
+            max_rounds: opts.max_rounds,
+            started_at: now(),
+            ..Default::default()
+        },
+    );
+    ui.emit();
 
-    let max_rounds: u8 = if auto_fix.unwrap_or(true) { 2 } else { 1 };
-    let result = execute_pipeline(&app, &workdir, &task, max_rounds, cancel_flag).await;
+    let result = execute(&mut ui, &opts, cancel).await;
 
-    app_state.orchestrator_running.store(false, Ordering::SeqCst);
+    if let Err(e) = &result {
+        let cancelled = e == CANCELLED;
+        ui.s.phase = if cancelled { "cancelled" } else { "error" }.into();
+        ui.s.outcome = ui.s.phase.clone();
+        ui.s.error = Some(e.clone());
+    }
+    ui.s.running = false;
+    ui.s.finished_at = Some(now());
+    ui.emit();
+    save_run(&app, &ui.s);
+    notify_finished(&app, &ui.s);
+
+    state.orchestrator_running.store(false, Ordering::SeqCst);
     crate::refresh_and_emit(&app, true).await;
-    result
+    result.map(|_| ())
 }
 
 #[tauri::command]
 pub fn cancel_dual_ai(app: AppHandle) {
-    let app_state = app.state::<crate::AppState>();
-    app_state.orchestrator_cancel.store(true, Ordering::SeqCst);
+    app.state::<crate::AppState>()
+        .orchestrator_cancel
+        .store(true, Ordering::SeqCst);
 }
 
-async fn execute_pipeline(
-    app: &AppHandle,
-    workdir: &str,
-    task: &str,
-    max_rounds: u8,
-    cancel_flag: &AtomicBool,
-) -> Result<(), String> {
-    let mut ui = OrchestratorState {
-        running: true,
-        phase: "plan".into(),
-        round: 1,
-        max_rounds,
-        ..Default::default()
-    };
-    emit_state(app, &ui);
+#[tauri::command]
+pub fn get_current_run(app: AppHandle) -> OrchestratorState {
+    app.state::<crate::AppState>()
+        .current_run
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| OrchestratorState::idle())
+}
 
-    // Phase 1: Claude Plan
-    let plan_prompt = format!(
-        "Analyze this task in the current repository and return a concise, actionable implementation plan (files to edit, key changes, edge cases). Do NOT edit files. Task: {task}"
-    );
-    let plan = match run_cmd_streaming("claude", &["-p", &plan_prompt], workdir, None, cancel_flag, |line| {
-        if !ui.plan_output.is_empty() {
-            ui.plan_output.push('\n');
-        }
-        ui.plan_output.push_str(line);
-        emit_state(app, &ui);
-    })
-    .await
-    {
-        Ok(out) => out,
-        Err(e) => {
-            ui.running = false;
-            ui.phase = if cancel_flag.load(Ordering::SeqCst) { "idle".into() } else { "error".into() };
-            ui.error = Some(e.clone());
-            emit_state(app, &ui);
-            return Err(e);
-        }
-    };
-    ui.plan_output = plan.clone();
+fn runs_dir(app: &AppHandle) -> Option<PathBuf> {
+    let dir = app.path().app_data_dir().ok()?.join("runs");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
 
-    let mut last_review = String::new();
-
-    for round in 1..=max_rounds {
-        ui.round = round;
-        ui.phase = "code".into();
-        if round > 1 {
-            ui.code_output.push_str(&format!("\n\n--- Auto-Fix Round {round} ---\n"));
-        }
-        emit_state(app, &ui);
-
-        // Phase 2: Codex Code & Fix
-        let code_prompt = if round == 1 {
-            format!(
-                "Implement the following plan in this repository, fix any compile/test issues, and summarize changes.\n\nTask: {task}\n\nPlan:\n{plan}"
-            )
-        } else {
-            format!(
-                "Fix the issues found during code review, then re-run build/tests to verify.\n\nOriginal Task: {task}\n\nReview Findings:\n{last_review}"
-            )
-        };
-
-        let code_res = run_cmd_streaming(
-            "codex",
-            &["exec", "--sandbox", "workspace-write", &code_prompt],
-            workdir,
-            None,
-            cancel_flag,
-            |line| {
-                if !ui.code_output.is_empty() {
-                    ui.code_output.push('\n');
-                }
-                ui.code_output.push_str(line);
-                emit_state(app, &ui);
-            },
-        )
-        .await;
-
-        if let Err(e) = code_res {
-            ui.running = false;
-            ui.phase = if cancel_flag.load(Ordering::SeqCst) { "idle".into() } else { "error".into() };
-            ui.error = Some(e.clone());
-            emit_state(app, &ui);
-            return Err(e);
-        }
-
-        let (files, diff) = collect_git_state(workdir, cancel_flag).await;
-        ui.changed_files = files;
-        ui.diff_output = diff.clone();
-
-        // Phase 3: Claude Review
-        ui.phase = "review".into();
-        if round > 1 {
-            ui.review_output.push_str(&format!("\n\n--- Review Round {round} ---\n"));
-        }
-        emit_state(app, &ui);
-
-        let review_input = if diff.is_empty() {
-            format!("No git diff detected. Codex output:\n{}", ui.code_output)
-        } else {
-            diff
-        };
-
-        let review_res = run_cmd_streaming(
-            "claude",
-            &[
-                "-p",
-                "Review this git diff for bugs, regressions, edge cases, and code quality. Start with 'LGTM' if clean, or list concrete issues to fix.",
-            ],
-            workdir,
-            Some(&review_input),
-            cancel_flag,
-            |line| {
-                if !ui.review_output.is_empty() {
-                    ui.review_output.push('\n');
-                }
-                ui.review_output.push_str(line);
-                emit_state(app, &ui);
-            },
-        )
-        .await;
-
-        match review_res {
-            Ok(out) => {
-                last_review = out;
-                let normalized = last_review.trim().to_uppercase();
-                if normalized.starts_with("LGTM") || normalized.contains("\nLGTM") {
-                    break;
-                }
-            }
-            Err(e) => {
-                ui.running = false;
-                ui.phase = if cancel_flag.load(Ordering::SeqCst) { "idle".into() } else { "error".into() };
-                ui.error = Some(e.clone());
-                emit_state(app, &ui);
-                return Err(e);
-            }
+fn save_run(app: &AppHandle, s: &OrchestratorState) {
+    if let Some(dir) = runs_dir(app) {
+        if let Ok(json) = serde_json::to_vec(s) {
+            let _ = std::fs::write(dir.join(format!("{}.json", s.id)), json);
         }
     }
+}
 
-    ui.running = false;
-    ui.phase = "done".into();
-    emit_state(app, &ui);
+#[tauri::command]
+pub fn list_runs(app: AppHandle) -> Vec<RunSummary> {
+    let Some(dir) = runs_dir(&app) else {
+        return Vec::new();
+    };
+    let mut out: Vec<RunSummary> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| std::fs::read(e.path()).ok())
+        .filter_map(|b| serde_json::from_slice::<OrchestratorState>(&b).ok())
+        .map(|s| RunSummary {
+            id: s.id,
+            task: s.task,
+            workdir: s.workdir,
+            outcome: s.outcome,
+            rounds: s.rounds.len(),
+            commit_sha: s.commit_sha,
+            started_at: s.started_at,
+            finished_at: s.finished_at,
+        })
+        .collect();
+    out.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+    out.truncate(200);
+    out
+}
+
+#[tauri::command]
+pub fn get_run(id: String, app: AppHandle) -> Result<OrchestratorState, String> {
+    if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err("id không hợp lệ".into());
+    }
+    let dir = runs_dir(&app).ok_or("Không mở được thư mục lịch sử")?;
+    let bytes = std::fs::read(dir.join(format!("{id}.json"))).map_err(|e| e.to_string())?;
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_run(id: String, app: AppHandle) -> Result<(), String> {
+    if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err("id không hợp lệ".into());
+    }
+    let dir = runs_dir(&app).ok_or("Không mở được thư mục lịch sử")?;
+    std::fs::remove_file(dir.join(format!("{id}.json"))).map_err(|e| e.to_string())
+}
+
+fn notify_finished(app: &AppHandle, s: &OrchestratorState) {
+    let (title, body) = match s.outcome.as_str() {
+        "pushed" => (
+            "Đã push ✅".to_string(),
+            format!(
+                "Claude duyệt sau {} vòng — đã push {} lên {}",
+                s.rounds.len(),
+                s.commit_sha.as_deref().map(|x| &x[..x.len().min(7)]).unwrap_or("?"),
+                s.push_branch
+            ),
+        ),
+        "committed" | "approved" => (
+            "Claude đã duyệt".to_string(),
+            format!("Sau {} vòng. {}", s.rounds.len(), s.error.clone().unwrap_or_default()),
+        ),
+        "needs_attention" => (
+            "Cần bạn xem".to_string(),
+            s.error.clone().unwrap_or_else(|| "Phiên dừng mà chưa được duyệt".into()),
+        ),
+        "cancelled" => ("Đã huỷ".to_string(), String::new()),
+        _ => (
+            "Dual-AI lỗi".to_string(),
+            s.error.clone().unwrap_or_default(),
+        ),
+    };
+    let body: String = body.chars().take(220).collect();
+    let _ = app.notification().builder().title(title).body(body).show();
+}
+
+// ---------------------------------------------------------------------------
+// Luồng chính
+// ---------------------------------------------------------------------------
+
+async fn execute(ui: &mut Ui<'_>, opts: &RunOptions, cancel: &AtomicBool) -> Result<(), String> {
+    let wd = ui.s.workdir.clone();
+    let task = ui.s.task.clone();
+
+    // --- Kiểm tra trước khi chạy ---
+    git(&wd, &["rev-parse", "--is-inside-work-tree"])
+        .await
+        .map_err(|_| format!("{wd} không phải git repo"))?;
+    let dirty = git(&wd, &["status", "--porcelain"]).await?;
+    if !dirty.trim().is_empty() {
+        return Err(
+            "Working tree đang có thay đổi chưa commit. Hãy commit hoặc stash trước, để diff và commit chỉ chứa thay đổi của agent."
+                .into(),
+        );
+    }
+    ui.s.base_sha = git(&wd, &["rev-parse", "HEAD"]).await?;
+    ui.s.branch = git(&wd, &["rev-parse", "--abbrev-ref", "HEAD"]).await?;
+    let base = ui.s.base_sha.clone();
+
+    // --- Plan (Claude, chỉ đọc) ---
+    ui.set_phase("plan");
+    let out = run_streaming(
+        "claude",
+        &["-p", "--permission-mode", "plan", &plan_prompt(&task)],
+        &wd,
+        None,
+        cancel,
+        |is_err, line| {
+            if !is_err {
+                push_line(&mut ui.s.plan_output, line);
+                ui.tick();
+            }
+        },
+    )
+    .await?;
+    if !out.ok {
+        return Err(format!("Claude (plan) lỗi: {}", out.detail()));
+    }
+    let plan = if out.stdout.is_empty() {
+        ui.s.plan_output.clone()
+    } else {
+        out.stdout.clone()
+    };
+    ui.s.plan_output = plan.clone();
+    ui.emit();
+
+    // --- Vòng code → kiểm tra → review ---
+    let mut feedback = String::new();
+    for r in 1..=ui.s.max_rounds {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(CANCELLED.into());
+        }
+        ui.s.round = r;
+        ui.s.rounds.push(RoundState {
+            index: r,
+            status: "code".into(),
+            started_at: now(),
+            ..Default::default()
+        });
+        ui.set_phase("code");
+
+        // Code (Codex, sandbox chỉ ghi trong workspace, không mạng)
+        let prompt = code_prompt(&task, &plan, r, &feedback);
+        let out = run_streaming(
+            "codex",
+            &["exec", "--sandbox", "workspace-write", &prompt],
+            &wd,
+            None,
+            cancel,
+            |_, line| {
+                push_line(&mut ui.cur().code_output, line);
+                ui.tick();
+            },
+        )
+        .await?;
+        if !out.ok {
+            return Err(format!("Codex lỗi (exit {:?}): {}", out.code, out.detail()));
+        }
+
+        // Thu diff so với commit gốc (tính cả file mới)
+        let _ = git_raw(&wd, &["add", "--intent-to-add", "--all"]).await;
+        let diff = git(&wd, &["diff", &base]).await.unwrap_or_default();
+        let files: Vec<String> = git(&wd, &["diff", "--name-status", &base])
+            .await
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        let stat = git(&wd, &["diff", "--shortstat", &base]).await.unwrap_or_default();
+        ui.s.diff_output = truncate_bytes(&diff, MAX_LOG_BYTES);
+        ui.s.changed_files = files.clone();
+        {
+            let cur = ui.cur();
+            cur.changed_files = files.clone();
+            cur.diff_stat = stat.trim().to_string();
+        }
+
+        if diff.trim().is_empty() {
+            let cur = ui.cur();
+            cur.status = "no_changes".into();
+            cur.finished_at = Some(now());
+            ui.s.phase = "needs_attention".into();
+            ui.s.outcome = "needs_attention".into();
+            ui.s.error = Some("Codex không tạo ra thay đổi nào. Xem output vòng này để biết lý do.".into());
+            ui.emit();
+            return Ok(());
+        }
+
+        // Kiểm tra tự động (tuỳ chọn)
+        let mut verify_note = "Không cấu hình lệnh kiểm tra.".to_string();
+        if !ui.s.verify_cmd.is_empty() {
+            let vcmd = ui.s.verify_cmd.clone();
+            ui.cur().status = "verify".into();
+            ui.set_phase("verify");
+            let (prog, args) = shell_invocation(&vcmd);
+            let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+            let out = run_streaming(prog, &arg_refs, &wd, None, cancel, |_, line| {
+                push_line(&mut ui.cur().verify_output, line);
+                ui.tick();
+            })
+            .await?;
+            if !out.ok {
+                let log = ui.cur().verify_output.clone();
+                feedback = format!(
+                    "Lệnh kiểm tra `{vcmd}` THẤT BẠI (exit {:?}). Sửa cho lệnh này pass. Đuôi output:\n```\n{}\n```",
+                    out.code,
+                    tail_lines(&log, 120)
+                );
+                let cur = ui.cur();
+                cur.status = "verify_failed".into();
+                cur.finished_at = Some(now());
+                ui.emit();
+                continue;
+            }
+            verify_note = format!("Lệnh kiểm tra `{vcmd}` PASS.");
+        }
+
+        // Review (Claude, chỉ đọc)
+        ui.cur().status = "review".into();
+        ui.set_phase("review");
+        let context = format!(
+            "# Task\n{task}\n\n# Kế hoạch đã duyệt\n{plan}\n\n# Kiểm tra tự động\n{verify_note}\n\n# Vòng\n{r}/{max}\n\n\
+# File thay đổi (so với {base_short})\n{files}\n\n# Git diff\n```diff\n{diff}\n```\n",
+            max = ui.s.max_rounds,
+            base_short = &base[..base.len().min(7)],
+            files = files.join("\n"),
+            diff = truncate_bytes(&diff, MAX_DIFF_BYTES),
+        );
+        let out = run_streaming(
+            "claude",
+            &["-p", "--permission-mode", "plan", REVIEW_PROMPT],
+            &wd,
+            Some(context),
+            cancel,
+            |is_err, line| {
+                if !is_err {
+                    push_line(&mut ui.cur().review_output, line);
+                    ui.tick();
+                }
+            },
+        )
+        .await?;
+        if !out.ok {
+            return Err(format!("Claude (review) lỗi: {}", out.detail()));
+        }
+        let review = if out.stdout.is_empty() {
+            ui.cur().review_output.clone()
+        } else {
+            out.stdout.clone()
+        };
+        let (lgtm, commit_msg) = parse_review(&review);
+        {
+            let cur = ui.cur();
+            cur.review_output = review.clone();
+            cur.status = if lgtm { "lgtm" } else { "changes" }.into();
+            cur.finished_at = Some(now());
+        }
+        ui.emit();
+
+        if lgtm {
+            ui.s.commit_message = Some(commit_msg.unwrap_or_else(|| fallback_commit_message(&task)));
+            return finalize(ui, opts, cancel).await;
+        }
+        feedback = review;
+    }
+
+    ui.s.phase = "needs_attention".into();
+    ui.s.outcome = "needs_attention".into();
+    ui.s.error = Some(format!(
+        "Đã chạy {} vòng (giới hạn an toàn) mà reviewer chưa duyệt. Thay đổi vẫn nằm trong working tree để bạn xem.",
+        ui.s.max_rounds
+    ));
+    ui.emit();
     Ok(())
+}
+
+async fn finalize(ui: &mut Ui<'_>, opts: &RunOptions, cancel: &AtomicBool) -> Result<(), String> {
+    let wd = ui.s.workdir.clone();
+    if !opts.auto_commit {
+        ui.s.phase = "done".into();
+        ui.s.outcome = "approved".into();
+        ui.emit();
+        return Ok(());
+    }
+
+    ui.set_phase("commit");
+    let msg = ui.s.commit_message.clone().unwrap_or_default();
+    let (_, staged) = {
+        let _ = git_raw(&wd, &["add", "--all"]).await;
+        git_raw(&wd, &["diff", "--cached", "--name-only"]).await
+    };
+    if !staged.trim().is_empty() {
+        let (mut ok, mut log) = git_raw(&wd, &["commit", "-m", &msg]).await;
+        if !ok {
+            // pre-commit hook có thể tự sửa file (format...) rồi báo lỗi: thêm lại và thử một lần nữa
+            let _ = git_raw(&wd, &["add", "--all"]).await;
+            let (ok2, log2) = git_raw(&wd, &["commit", "-m", &msg]).await;
+            ok = ok2;
+            log = format!("{log}\n--- thử lại ---\n{log2}");
+        }
+        push_line(&mut ui.s.push_output, &log);
+        if !ok {
+            ui.s.phase = "needs_attention".into();
+            ui.s.outcome = "needs_attention".into();
+            ui.s.error = Some("Claude đã duyệt nhưng commit thất bại (xem log commit/push). Thay đổi vẫn ở working tree.".into());
+            ui.emit();
+            return Ok(());
+        }
+    }
+    ui.s.commit_sha = git(&wd, &["rev-parse", "HEAD"]).await.ok();
+    ui.emit();
+
+    if !opts.auto_push {
+        ui.s.phase = "done".into();
+        ui.s.outcome = "committed".into();
+        ui.emit();
+        return Ok(());
+    }
+
+    ui.set_phase("push");
+    let refspec = format!("HEAD:refs/heads/{}", opts.push_branch);
+    let out = run_streaming("git", &["push", "origin", &refspec], &wd, None, cancel, |_, line| {
+        push_line(&mut ui.s.push_output, line);
+        ui.tick();
+    })
+    .await?;
+    if !out.ok {
+        ui.s.phase = "needs_attention".into();
+        ui.s.outcome = "committed".into();
+        ui.s.error = Some(format!(
+            "Đã commit nhưng push lên {} thất bại: {}",
+            opts.push_branch,
+            out.detail()
+        ));
+        ui.emit();
+        return Ok(());
+    }
+    ui.s.phase = "done".into();
+    ui.s.outcome = "pushed".into();
+    ui.emit();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_lgtm_with_commit() {
+        let (ok, msg) = parse_review("VERDICT: LGTM\nCOMMIT: docs(readme): thêm mục agent\nỔn.");
+        assert!(ok);
+        assert_eq!(msg.as_deref(), Some("docs(readme): thêm mục agent"));
+    }
+
+    #[test]
+    fn parse_changes() {
+        let (ok, msg) = parse_review("**VERDICT: CHANGES**\n1. Thiếu test");
+        assert!(!ok);
+        assert!(msg.is_none());
+    }
+
+    #[test]
+    fn parse_markdown_wrapped_verdict() {
+        let (ok, _) = parse_review("`VERDICT: LGTM`\n`COMMIT: fix: x`");
+        assert!(ok);
+    }
+
+    #[test]
+    fn fallback_plain_lgtm() {
+        assert!(parse_review("LGTM, không có vấn đề").0);
+        assert!(!parse_review("Có 2 lỗi cần sửa. Không LGTM").0);
+    }
+
+    #[test]
+    fn branch_validation() {
+        assert!(valid_branch("main"));
+        assert!(valid_branch("qf/thu-nghiem"));
+        assert!(!valid_branch("-f"));
+        assert!(!valid_branch("a b"));
+        assert!(!valid_branch("a..b"));
+        assert!(!valid_branch(""));
+    }
+
+    #[test]
+    fn truncate_is_char_safe() {
+        let s = "ệệệệ";
+        let t = truncate_bytes(s, 4);
+        assert!(t.starts_with("ệ"));
+    }
 }

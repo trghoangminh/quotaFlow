@@ -1,7 +1,7 @@
 [package]
 name = "quota-flow"
-version = "0.1.0"
-description = "Windows system tray app for monitoring Claude and Codex subscription token quotas"
+version = "0.2.0"
+description = "macOS app điều phối Claude (plan, review) và Codex (code) kèm theo dõi quota"
 authors = ["minh.truong"]
 edition = "2021"
 
@@ -18,6 +18,7 @@ tauri-plugin-notification = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
+tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }

@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "QuotaFlow",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "identifier": "com.quotaflow.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -14,14 +14,18 @@
       {
         "label": "main",
         "title": "QuotaFlow",
-        "width": 400,
-        "height": 520,
-        "resizable": false,
-        "decorations": false,
-        "transparent": true,
-        "alwaysOnTop": true,
-        "skipTaskbar": true,
-        "visible": false
+        "width": 1240,
+        "height": 800,
+        "minWidth": 960,
+        "minHeight": 620,
+        "resizable": true,
+        "center": true,
+        "decorations": true,
+        "transparent": false,
+        "visible": true,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "backgroundColor": "#0A0B10"
       }
     ],
     "security": {
@@ -33,9 +37,18 @@
     "targets": "all",
     "createUpdaterArtifacts": true,
     "icon": [
-      "icons/icon.png",
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "category": "DeveloperTool",
+    "shortDescription": "Điều phối Claude và Codex",
+    "copyright": "© 2026 minh.truong",
+    "macOS": {
+      "minimumSystemVersion": "12.0"
+    }
   },
   "plugins": {
     "updater": {
