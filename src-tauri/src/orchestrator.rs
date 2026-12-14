@@ -678,7 +678,9 @@ Task: {task}"
 }
 
 const CODE_RULES: &str = "Quy tắc: tuân thủ AGENTS.md nếu có. KHÔNG commit, KHÔNG push — để mọi thay đổi trong working tree. \
-Chỉ đọc những file cần cho task. Chạy test/lint phù hợp nếu làm được. Cuối cùng tóm tắt ngắn (tối đa 5 dòng) những gì đã đổi.";
+Chỉ đọc những file cần cho task. \
+Mọi thay đổi hành vi phải có test tương ứng (thêm mới hoặc cập nhật test sẵn có), gồm cả trường hợp biên và trường hợp lỗi; \
+sửa bug thì thêm test tái hiện bug. Chạy test/lint phù hợp nếu làm được. Cuối cùng tóm tắt ngắn (tối đa 5 dòng) những gì đã đổi, kể cả test đã thêm.";
 
 /// Prompt ngắn khi nối tiếp phiên Codex cũ: Codex đã có ngữ cảnh, chỉ cần feedback.
 fn code_followup_prompt(round: u8, feedback: &str) -> String {
@@ -705,7 +707,8 @@ Sửa ĐÚNG các điểm trong feedback, giữ nguyên phần đã đúng.\n{ru
 }
 
 const REVIEW_PROMPT: &str = "Bạn là reviewer khó tính. Stdin chứa task, kế hoạch, kết quả kiểm tra và git diff (so với commit gốc) do Codex tạo. \
-Bạn được đọc file trong repo để đối chiếu. Đánh giá: đã làm đúng và đủ task chưa, bug, regression, edge case, vi phạm AGENTS.md/CLAUDE.md, rủi ro bảo mật.\n\
+Bạn được đọc file trong repo để đối chiếu. Đánh giá: đã làm đúng và đủ task chưa, bug, regression, edge case, vi phạm AGENTS.md/CLAUDE.md, rủi ro bảo mật, \
+và TEST: thay đổi hành vi mà không có test tương ứng (hoặc test không thực sự kiểm tra hành vi mới, thiếu trường hợp lỗi/biên quan trọng) thì phải trả CHANGES và nêu test cần thêm.\n\
 ĐỊNH DẠNG BẮT BUỘC (tiếng Việt):\n\
 Dòng 1: đúng một trong hai `VERDICT: LGTM` hoặc `VERDICT: CHANGES`.\n\
 Nếu LGTM: dòng 2 là `COMMIT: <commit message ngắn kiểu Conventional Commits, tiếng Việt>`, sau đó tóm tắt 1-3 dòng.\n\
