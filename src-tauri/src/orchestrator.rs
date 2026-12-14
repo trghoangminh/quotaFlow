@@ -300,7 +300,7 @@ async fn execute_pipeline(
 
         let code_res = run_cmd_streaming(
             "codex",
-            &["exec", "--full-auto", &code_prompt],
+            &["exec", "--sandbox", "workspace-write", &code_prompt],
             workdir,
             None,
             cancel_flag,

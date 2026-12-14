@@ -30,10 +30,10 @@ Delegate implementation, bug fixing, and build/test verification to Codex:
 
 ```powershell
 $env:Path = "$env:USERPROFILE\.cargo\bin;" + $env:Path
-codex.cmd exec --full-auto "Implement the following plan in C:\minh.truong\quotaFlow, then run npm.cmd run build and cargo check (in src-tauri) to verify zero errors. Plan: <CLAUDE_PLAN>"
+codex.cmd exec --sandbox workspace-write "Implement the following plan in C:\minh.truong\quotaFlow, then run npm.cmd run build and cargo check (in src-tauri) to verify zero errors. Plan: <CLAUDE_PLAN>"
 ```
 
-If build or tests fail, re-run `codex.cmd exec --full-auto` with the exact error output until checks pass.
+If build or tests fail, re-run `codex.cmd exec --sandbox workspace-write` with the exact error output until checks pass.
 
 ## Phase 3: Review (Claude)
 Collect the diff and have Claude review it for bugs, regressions, and code quality:
@@ -42,5 +42,5 @@ Collect the diff and have Claude review it for bugs, regressions, and code quali
 git diff | claude.cmd -p "Review this git diff from C:\minh.truong\quotaFlow. List any bugs, edge-case issues, security risks, or missing checks. Reply 'LGTM' if clean."
 ```
 
-- If Claude flags issues -> return to **Phase 2** and pass Claude's review notes to `codex.cmd exec --full-auto` to fix.
+- If Claude flags issues -> return to **Phase 2** and pass Claude's review notes to `codex.cmd exec --sandbox workspace-write` to fix.
 - If Claude replies `LGTM` (or no actionable issues remain) -> run final verification (`npm.cmd run build` / `cargo check`) and report the summary to the user.
