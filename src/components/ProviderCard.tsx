@@ -168,7 +168,14 @@ export function ProviderCard({ snapshot, index }: ProviderCardProps) {
             )}
           </div>
         </div>
-        {renderStatus()}
+        <div className="flex items-center gap-2">
+          {snapshot.source === "cache" && (
+            <span className="text-[10px] text-zinc-500" title="Lần cập nhật gần nhất lỗi — đang hiện số liệu tốt gần nhất">
+              số liệu cũ
+            </span>
+          )}
+          {renderStatus()}
+        </div>
       </div>
 
       {isUnavailable && !snapshot.session5h && !snapshot.weekly7d ? (

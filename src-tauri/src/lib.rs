@@ -4,10 +4,10 @@ mod providers;
 mod tray;
 mod watcher;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::Client;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
@@ -23,7 +23,14 @@ pub struct AppState {
     pub orchestrator_running: AtomicBool,
     pub orchestrator_cancel: AtomicBool,
     pub current_run: Mutex<orchestrator::OrchestratorState>,
+    /// Số liệu quota tốt gần nhất của từng provider (giữ lại khi lần gọi sau lỗi)
+    pub last_good: Mutex<HashMap<String, QuotaSnapshot>>,
+    /// Lần cuối gọi API quota (để không gọi dồn dập khi ~/.claude thay đổi liên tục)
+    pub last_api_call: Mutex<Option<Instant>>,
 }
+
+/// Khoảng tối thiểu giữa 2 lần gọi API quota khi không bị ép (watcher, mở app).
+const MIN_API_INTERVAL: Duration = Duration::from_secs(120);
 
 pub fn show_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
@@ -39,7 +46,7 @@ async fn get_quotas(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<QuotaSnapshot>, String> {
-    let snapshots = fetch_all(&state.client, force_api).await;
+    let snapshots = fetch_all(&state, force_api).await;
     {
         let mut guard = state.snapshots.lock().map_err(|e| e.to_string())?;
         *guard = snapshots.clone();
@@ -48,21 +55,63 @@ async fn get_quotas(
     Ok(snapshots)
 }
 
-async fn fetch_all(client: &Client, force_api: bool) -> Vec<QuotaSnapshot> {
-    let claude = ClaudeProvider;
-    let codex = CodexProvider;
+async fn fetch_all(state: &AppState, force_api: bool) -> Vec<QuotaSnapshot> {
+    // Không ép và vừa gọi API gần đây -> dùng lại số liệu đang có, tránh bị 429.
+    let recent = state
+        .last_api_call
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .is_some_and(|t| t.elapsed() < MIN_API_INTERVAL);
+    if !force_api && recent {
+        if let Ok(g) = state.snapshots.lock() {
+            if !g.is_empty() {
+                return g.clone();
+            }
+        }
+    }
+    if let Ok(mut g) = state.last_api_call.lock() {
+        *g = Some(Instant::now());
+    }
 
     let (claude_snap, codex_snap) = tokio::join!(
-        claude.fetch(client, force_api),
-        codex.fetch(client, force_api)
+        ClaudeProvider.fetch(&state.client, true),
+        CodexProvider.fetch(&state.client, force_api)
     );
 
-    vec![claude_snap, codex_snap]
+    [claude_snap, codex_snap]
+        .into_iter()
+        .map(|snap| keep_last_good(state, snap))
+        .collect()
+}
+
+/// Lần gọi lỗi (429, token đang làm mới, mạng) thì giữ số liệu tốt gần nhất,
+/// chỉ đổi trạng thái để giao diện báo "dữ liệu cũ" thay vì xoá trắng.
+fn keep_last_good(state: &AppState, snap: QuotaSnapshot) -> QuotaSnapshot {
+    let Ok(mut cache) = state.last_good.lock() else {
+        return snap;
+    };
+    if snap.status == ProviderStatus::Ok && (snap.session_5h.is_some() || snap.weekly_7d.is_some()) {
+        cache.insert(snap.provider.clone(), snap.clone());
+        return snap;
+    }
+    if snap.status == ProviderStatus::NotLoggedIn {
+        cache.remove(&snap.provider);
+        return snap;
+    }
+    match cache.get(&snap.provider) {
+        Some(good) => QuotaSnapshot {
+            status: snap.status,
+            source: "cache".into(),
+            ..good.clone()
+        },
+        None => snap,
+    }
 }
 
 pub async fn refresh_and_emit(app: &AppHandle, force_api: bool) {
     let state = app.state::<AppState>();
-    let snapshots = fetch_all(&state.client, force_api).await;
+    let snapshots = fetch_all(&state, force_api).await;
 
     if let Ok(mut guard) = state.snapshots.lock() {
         *guard = snapshots.clone();
@@ -145,6 +194,8 @@ pub fn run() {
             orchestrator_running: AtomicBool::new(false),
             orchestrator_cancel: AtomicBool::new(false),
             current_run: Mutex::new(orchestrator::OrchestratorState::idle()),
+            last_good: Mutex::new(HashMap::new()),
+            last_api_call: Mutex::new(None),
         })
         .setup(|app| {
             tray::setup_tray(app.handle())?;

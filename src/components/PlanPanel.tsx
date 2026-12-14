@@ -5,11 +5,32 @@ import { shortSha } from "../lib/format";
 
 export type ItemStatus = "pending" | "running" | "done" | "attention";
 
+const MANUAL_KEY = "quotaflow.manualDone.v1";
+
+/** Task người dùng tự đánh dấu xong (vd: đã sửa tay và push ngoài app). Khoá: workdir::id */
+export function manualDoneSet(): Set<string> {
+  try {
+    return new Set(JSON.parse(localStorage.getItem(MANUAL_KEY) ?? "[]"));
+  } catch {
+    return new Set();
+  }
+}
+
+export function setManualDone(workdir: string, id: string, done: boolean) {
+  const s = manualDoneSet();
+  const k = `${workdir}::${id}`;
+  if (done) s.add(k);
+  else s.delete(k);
+  localStorage.setItem(MANUAL_KEY, JSON.stringify([...s]));
+}
+
 export function planItemStatus(item: PlanItem, runs: RunSummary[], workdir: string, liveItemId: string | null): {
   status: ItemStatus;
   sha?: string | null;
+  manual?: boolean;
 } {
   if (liveItemId === item.id) return { status: "running" };
+  if (manualDoneSet().has(`${workdir}::${item.id}`)) return { status: "done", manual: true };
   const mine = runs.filter((r) => r.planItemId === item.id && r.workdir === workdir);
   const done = mine.find((r) => r.outcome === "pushed" || r.outcome === "committed" || r.outcome === "approved");
   if (done) return { status: "done", sha: done.commitSha };
@@ -38,6 +59,11 @@ interface Props {
 
 export function PlanPanel({ items, runs, workdir, liveItemId, busy, autoContinue, onToggleAuto, onRun }: Props) {
   const [open, setOpen] = useState(true);
+  const [, setTick] = useState(0);
+  const toggleManual = (id: string, done: boolean) => {
+    setManualDone(workdir, id, done);
+    setTick((t) => t + 1);
+  };
   const statuses = items.map((it) => ({ it, ...planItemStatus(it, runs, workdir, liveItemId) }));
   const doneCount = statuses.filter((x) => x.status === "done").length;
   const next = statuses.find((x) => x.status === "pending" || x.status === "attention");
@@ -59,7 +85,7 @@ export function PlanPanel({ items, runs, workdir, liveItemId, busy, autoContinue
       {open && (
         <>
           <ul className="max-h-[260px] space-y-0.5 overflow-y-auto px-1.5 pb-1.5">
-            {statuses.map(({ it, status, sha }) => (
+            {statuses.map(({ it, status, sha, manual }) => (
               <li
                 key={it.id}
                 className={`group flex items-start gap-2 rounded-md px-2 py-1.5 ${status === "running" ? "bg-indigo-500/10" : "hover:bg-white/[0.035]"}`}
@@ -74,9 +100,23 @@ export function PlanPanel({ items, runs, workdir, liveItemId, busy, autoContinue
                     {it.title}
                   </div>
                   {status === "done" && sha && <div className="font-mono text-[10.5px] text-zinc-600">{shortSha(sha)}</div>}
+                  {manual && (
+                    <button onClick={() => toggleManual(it.id, false)} className="text-[10.5px] text-zinc-600 hover:text-zinc-300">
+                      đánh dấu tay · bỏ đánh dấu
+                    </button>
+                  )}
                   {status === "attention" && <div className="text-[10.5px] text-amber-300/80">Lần chạy trước cần bạn xem</div>}
                   {it.usePlan && status !== "done" && <div className="text-[10.5px] text-zinc-600">có bước lập kế hoạch</div>}
                 </div>
+                {status === "attention" && (
+                  <button
+                    onClick={() => toggleManual(it.id, true)}
+                    title="Đã xử lý ngoài app (vd: sửa tay rồi push) — đánh dấu xong"
+                    className="rounded p-1 text-zinc-500 opacity-0 hover:bg-white/[0.08] hover:text-emerald-300 group-hover:opacity-100"
+                  >
+                    <CheckCircle2 className="h-3 w-3" />
+                  </button>
+                )}
                 {status !== "done" && status !== "running" && (
                   <button
                     disabled={busy}

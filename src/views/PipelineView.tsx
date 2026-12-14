@@ -76,7 +76,7 @@ function roundSteps(s: OrchestratorState, r: RoundState, isLast: boolean): Step[
     const v: Step = { key: `r${r.index}-verify`, title: "Kiểm tra", agent: "shell", status: "pending", round: r.index };
     if (r.status === "verify") v.status = live ? "active" : failedHere ? "error" : "pending";
     else if (r.status === "verify_failed") Object.assign(v, { status: "error", badge: "Thất bại → gửi Codex" });
-    else if (["review", "lgtm", "changes"].includes(r.status)) Object.assign(v, { status: "done", badge: "Pass" });
+    else if (["review", "lgtm", "changes", "hook_failed"].includes(r.status)) Object.assign(v, { status: "done", badge: "Pass" });
     else if (r.status === "no_changes" || r.status === "protected") v.status = "skipped";
     steps.push(v);
   }
@@ -86,6 +86,7 @@ function roundSteps(s: OrchestratorState, r: RoundState, isLast: boolean): Step[
   if (r.status === "review") rv.status = live ? "active" : failedHere ? "error" : "pending";
   else if (r.status === "lgtm") Object.assign(rv, { status: "done", badge: "LGTM" });
   else if (r.status === "changes") Object.assign(rv, { status: "warn", badge: "Cần sửa → gửi Codex" });
+  else if (r.status === "hook_failed") Object.assign(rv, { status: "warn", badge: "LGTM nhưng hook commit chặn → gửi Codex" });
   else if (r.status === "verify_failed" || r.status === "no_changes" || r.status === "protected") rv.status = "skipped";
   rv.tokens = claudeTok(r.reviewTokens);
   steps.push(rv);
@@ -207,14 +208,24 @@ export function PipelineView({ live, viewing, onExitViewing, settings, rememberW
   const logRef = useRef<HTMLDivElement>(null);
   const eff = effectiveOptions(settings, project);
 
+  const [cfgTick, setCfgTick] = useState(0);
+  // Sửa .quotaflow.json bên ngoài rồi quay lại app -> đọc lại kế hoạch.
   useEffect(() => {
-    setProject(null);
+    const onFocus = () => setCfgTick((t) => t + 1);
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, []);
+
+  useEffect(() => {
     setProjectError(null);
-    if (!settings.workdir) return;
+    if (!settings.workdir) {
+      setProject(null);
+      return;
+    }
     invoke<ProjectConfig | null>("read_project_config", { workdir: settings.workdir })
       .then(setProject)
       .catch((e) => setProjectError(String(e)));
-  }, [settings.workdir, live.running]);
+  }, [settings.workdir, live.running, cfgTick]);
 
   useEffect(() => {
     if (!live.running) invoke<RunSummary[]>("list_runs").then(setRuns).catch(() => {});

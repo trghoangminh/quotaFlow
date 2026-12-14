@@ -679,6 +679,7 @@ Task: {task}"
 
 const CODE_RULES: &str = "Quy tắc: tuân thủ AGENTS.md nếu có. KHÔNG commit, KHÔNG push — để mọi thay đổi trong working tree. \
 Chỉ đọc những file cần cho task. \
+Commit sẽ chạy pre-commit hook của repo (lint, format, detect-secrets): chuỗi mẫu trông giống secret trong test/docs phải tránh hoặc đánh dấu theo quy ước của repo. \
 Mọi thay đổi hành vi phải có test tương ứng (thêm mới hoặc cập nhật test sẵn có), gồm cả trường hợp biên và trường hợp lỗi; \
 sửa bug thì thêm test tái hiện bug. Chạy test/lint phù hợp nếu làm được. Cuối cùng tóm tắt ngắn (tối đa 5 dòng) những gì đã đổi, kể cả test đã thêm.";
 
@@ -1058,17 +1059,28 @@ async fn execute(ui: &mut Ui<'_>, opts: &RunOptions, cancel: &AtomicBool) -> Res
         };
         ui.cur().resumed = resumed;
         let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        // Đọc token/session ngay trên luồng (log có thể bị cắt khi quá dài).
+        let mut next_is_tokens = false;
+        let mut tokens: Option<u64> = None;
+        let mut session_seen: Option<String> = None;
         let out = run_streaming("codex", &arg_refs, &wd, None, cancel, |_, line| {
+            if next_is_tokens {
+                next_is_tokens = false;
+                if let Some(v) = parse_codex_tokens(&format!("tokens used\n{line}")) {
+                    tokens = Some(v);
+                }
+            } else if line.trim().eq_ignore_ascii_case("tokens used") {
+                next_is_tokens = true;
+            } else if session_seen.is_none() {
+                session_seen = parse_codex_session(line);
+            }
             push_line(&mut ui.cur().code_output, line);
             ui.tick();
         })
         .await?;
-        {
-            let all = format!("{}\n{}", out.stderr, out.stdout);
-            ui.cur().code_tokens = parse_codex_tokens(&all);
-            if codex_session.is_none() {
-                codex_session = parse_codex_session(&all);
-            }
+        ui.cur().code_tokens = tokens;
+        if codex_session.is_none() {
+            codex_session = session_seen;
         }
         if !out.ok {
             return Err(format!("Codex lỗi (exit {:?}): {}", out.code, out.detail()));
@@ -1234,7 +1246,18 @@ async fn execute(ui: &mut Ui<'_>, opts: &RunOptions, cancel: &AtomicBool) -> Res
 
         if lgtm {
             ui.s.commit_message = Some(commit_msg.unwrap_or_else(|| fallback_commit_message(&task)));
-            return finalize(ui, opts, cancel).await;
+            let last = r == ui.s.max_rounds;
+            match finalize(ui, opts, cancel, last).await? {
+                Finalize::Done => return Ok(()),
+                Finalize::HookFailed(fb) => {
+                    ui.cur().status = "hook_failed".into();
+                    ui.s.commit_message = None;
+                    ui.s.phase = "code".into();
+                    ui.emit();
+                    feedback = fb;
+                    continue;
+                }
+            }
         }
         feedback = review_text;
     }
@@ -1249,13 +1272,19 @@ async fn execute(ui: &mut Ui<'_>, opts: &RunOptions, cancel: &AtomicBool) -> Res
     Ok(())
 }
 
-async fn finalize(ui: &mut Ui<'_>, opts: &RunOptions, cancel: &AtomicBool) -> Result<(), String> {
+/// Kết quả bước commit/push: xong, hoặc hook commit chặn -> trả log để Codex sửa ở vòng sau.
+enum Finalize {
+    Done,
+    HookFailed(String),
+}
+
+async fn finalize(ui: &mut Ui<'_>, opts: &RunOptions, cancel: &AtomicBool, last_round: bool) -> Result<Finalize, String> {
     let wd = ui.s.workdir.clone();
     if !opts.auto_commit {
         ui.s.phase = "done".into();
         ui.s.outcome = "approved".into();
         ui.emit();
-        return Ok(());
+        return Ok(Finalize::Done);
     }
 
     ui.set_phase("commit");
@@ -1274,12 +1303,22 @@ async fn finalize(ui: &mut Ui<'_>, opts: &RunOptions, cancel: &AtomicBool) -> Re
             log = format!("{log}\n--- thử lại ---\n{log2}");
         }
         push_line(&mut ui.s.push_output, &log);
+        if !ok && !last_round {
+            // Bỏ stage, giữ nguyên working tree; log hook thành feedback cho Codex.
+            let _ = git_raw(&wd, &["reset", "--quiet"]).await;
+            return Ok(Finalize::HookFailed(format!(
+                "Reviewer đã duyệt nhưng `git commit` bị pre-commit hook của repo chặn. Sửa để hook pass \
+(vd: chuỗi giống secret trong test/docs thì thêm `# pragma: allowlist secret` hoặc đổi giá trị mẫu; lỗi lint/format thì sửa theo). \
+Không đổi logic đã được duyệt. Log hook:\n```\n{}\n```",
+                tail_lines(&log, 60)
+            )));
+        }
         if !ok {
             ui.s.phase = "needs_attention".into();
             ui.s.outcome = "needs_attention".into();
             ui.s.error = Some("Claude đã duyệt nhưng commit thất bại (xem log commit/push). Thay đổi vẫn ở working tree.".into());
             ui.emit();
-            return Ok(());
+            return Ok(Finalize::Done);
         }
     }
     ui.s.commit_sha = git(&wd, &["rev-parse", "HEAD"]).await.ok();
@@ -1289,7 +1328,7 @@ async fn finalize(ui: &mut Ui<'_>, opts: &RunOptions, cancel: &AtomicBool) -> Re
         ui.s.phase = "done".into();
         ui.s.outcome = "committed".into();
         ui.emit();
-        return Ok(());
+        return Ok(Finalize::Done);
     }
 
     ui.set_phase("push");
@@ -1308,12 +1347,12 @@ async fn finalize(ui: &mut Ui<'_>, opts: &RunOptions, cancel: &AtomicBool) -> Re
             out.detail()
         ));
         ui.emit();
-        return Ok(());
+        return Ok(Finalize::Done);
     }
     ui.s.phase = "done".into();
     ui.s.outcome = "pushed".into();
     ui.emit();
-    Ok(())
+    Ok(Finalize::Done)
 }
 
 #[cfg(test)]

@@ -55,14 +55,16 @@ const NAV: { key: View; label: string; icon: typeof Workflow }[] = [
 
 function MiniQuota({ snap }: { snap: QuotaSnapshot }) {
   const name = snap.provider === "claude" ? "Claude" : "Codex";
-  const ok = snap.status.kind === "ok" && snap.session5h;
-  const used = ok ? Math.round(snap.session5h!.usedPercent) : null;
+  const used = snap.session5h ? Math.round(snap.session5h.usedPercent) : null;
+  const stale = snap.source === "cache";
   const tone =
     used === null ? "bg-zinc-600" : used >= 85 ? "bg-rose-400" : used >= 60 ? "bg-amber-400" : "bg-emerald-400";
   return (
     <div className="space-y-1">
       <div className="flex items-center justify-between text-[11px]">
-        <span className="text-zinc-400">{name} · 5g</span>
+        <span className="text-zinc-400" title={stale ? "Lần cập nhật gần nhất lỗi — đang hiện số liệu cũ" : undefined}>
+          {name} · 5g{stale && <span className="text-zinc-600"> · cũ</span>}
+        </span>
         <span className="tabular-nums text-zinc-300">{used === null ? "—" : `${100 - used}% còn`}</span>
       </div>
       <div className="h-1 overflow-hidden rounded-full bg-white/[0.07]">

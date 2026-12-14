@@ -52,7 +52,8 @@ export type RoundStatus =
   | "changes"
   | "verify_failed"
   | "no_changes"
-  | "protected";
+  | "protected"
+  | "hook_failed";
 
 export interface TokenUsage {
   input: number;
