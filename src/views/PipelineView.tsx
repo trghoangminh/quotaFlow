@@ -24,8 +24,9 @@ import {
   Workflow,
   XCircle,
 } from "lucide-react";
-import { OrchestratorState, RoundState } from "../types/quota";
-import { Settings, toRunOptions } from "../lib/settings";
+import { OrchestratorState, ProjectConfig, RoundState, RunSummary } from "../types/quota";
+import { effectiveOptions, Settings, toRunOptions } from "../lib/settings";
+import { PlanPanel, planItemStatus } from "../components/PlanPanel";
 import { claudeFresh, fmtTokens, formatDuration, OUTCOME_META, projectName, shortSha } from "../lib/format";
 import { TokenUsage } from "../types/quota";
 
@@ -64,6 +65,7 @@ function roundSteps(s: OrchestratorState, r: RoundState, isLast: boolean): Step[
   let code: Step = { key: `r${r.index}-code`, title: "Viết code", agent: "codex", status: "done", round: r.index };
   if (r.status === "code") code.status = live ? "active" : failedHere ? "error" : "pending";
   if (r.status === "no_changes") code = { ...code, status: "warn", badge: "Không có thay đổi" };
+  else if (r.status === "protected") code = { ...code, status: "error", badge: "Sửa file được bảo vệ → chờ duyệt" };
   else if (r.diffStat) code.badge = r.diffStat.replace(/ files? changed/, " file").replace(/insertions?\(\+\)/, "+").replace(/deletions?\(-\)/, "−");
   if (r.resumed && r.index > 1) code.badge = `nối tiếp phiên${code.badge ? ` · ${code.badge}` : ""}`;
   if (r.codeTokens) code.tokens = `${fmtTokens(r.codeTokens)} tok`;
@@ -75,7 +77,7 @@ function roundSteps(s: OrchestratorState, r: RoundState, isLast: boolean): Step[
     if (r.status === "verify") v.status = live ? "active" : failedHere ? "error" : "pending";
     else if (r.status === "verify_failed") Object.assign(v, { status: "error", badge: "Thất bại → gửi Codex" });
     else if (["review", "lgtm", "changes"].includes(r.status)) Object.assign(v, { status: "done", badge: "Pass" });
-    else if (r.status === "no_changes") v.status = "skipped";
+    else if (r.status === "no_changes" || r.status === "protected") v.status = "skipped";
     steps.push(v);
   }
 
@@ -84,7 +86,7 @@ function roundSteps(s: OrchestratorState, r: RoundState, isLast: boolean): Step[
   if (r.status === "review") rv.status = live ? "active" : failedHere ? "error" : "pending";
   else if (r.status === "lgtm") Object.assign(rv, { status: "done", badge: "LGTM" });
   else if (r.status === "changes") Object.assign(rv, { status: "warn", badge: "Cần sửa → gửi Codex" });
-  else if (r.status === "verify_failed" || r.status === "no_changes") rv.status = "skipped";
+  else if (r.status === "verify_failed" || r.status === "no_changes" || r.status === "protected") rv.status = "skipped";
   rv.tokens = claudeTok(r.reviewTokens);
   steps.push(rv);
   return steps;
@@ -196,7 +198,27 @@ export function PipelineView({ live, viewing, onExitViewing, settings, rememberW
   const [tab, setTab] = useState<"log" | "diff" | "files">("log");
   const [now, setNow] = useState(() => Date.now() / 1000);
   const [showRecent, setShowRecent] = useState(false);
+  const [project, setProject] = useState<ProjectConfig | null>(null);
+  const [projectError, setProjectError] = useState<string | null>(null);
+  const [runs, setRuns] = useState<RunSummary[]>([]);
+  const [autoContinue, setAutoContinue] = useState(false);
+  const autoRef = useRef(autoContinue);
+  autoRef.current = autoContinue;
   const logRef = useRef<HTMLDivElement>(null);
+  const eff = effectiveOptions(settings, project);
+
+  useEffect(() => {
+    setProject(null);
+    setProjectError(null);
+    if (!settings.workdir) return;
+    invoke<ProjectConfig | null>("read_project_config", { workdir: settings.workdir })
+      .then(setProject)
+      .catch((e) => setProjectError(String(e)));
+  }, [settings.workdir, live.running]);
+
+  useEffect(() => {
+    if (!live.running) invoke<RunSummary[]>("list_runs").then(setRuns).catch(() => {});
+  }, [live.running, live.id]);
 
   const steps = useMemo(() => buildSteps(s), [s]);
   const followKey = steps.filter((x) => x.status === "active").pop()?.key ?? steps[steps.length - 1]?.key ?? "";
@@ -248,7 +270,33 @@ export function PipelineView({ live, viewing, onExitViewing, settings, rememberW
     }
   };
 
-  const cancel = () => invoke("cancel_dual_ai").catch(console.error);
+  const runItem = async (id: string) => {
+    if (!settings.workdir || live.running) return;
+    const workdir = settings.workdir;
+    setLocalError(null);
+    setSelected(null);
+    setTab("log");
+    let current: string | undefined = id;
+    while (current) {
+      try {
+        await invoke("run_dual_ai", { workdir, task: "", options: toRunOptions(settings), planItem: current });
+      } catch (err) {
+        setLocalError(String(err));
+        break;
+      }
+      const st = await invoke<OrchestratorState>("get_current_run");
+      const list = await invoke<RunSummary[]>("list_runs");
+      setRuns(list);
+      if (!autoRef.current || st.outcome !== "pushed") break;
+      const cfg = await invoke<ProjectConfig | null>("read_project_config", { workdir }).catch(() => null);
+      current = cfg?.plan.find((it) => planItemStatus(it, list, workdir, null).status === "pending")?.id;
+    }
+  };
+
+  const cancel = () => {
+    setAutoContinue(false);
+    invoke("cancel_dual_ai").catch(console.error);
+  };
 
   const meta = OUTCOME_META[s.running ? "running" : s.outcome] ?? OUTCOME_META.idle;
   const elapsed = s.startedAt ? (s.finishedAt ?? now) - s.startedAt : 0;
@@ -336,14 +384,14 @@ export function PipelineView({ live, viewing, onExitViewing, settings, rememberW
               </div>
 
               <textarea
-                rows={4}
+                rows={3}
                 value={task}
                 onChange={(e) => setTask(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) run();
                 }}
                 disabled={live.running}
-                placeholder="Mô tả task hoặc bug cần sửa…"
+                placeholder="Task tự do (hoặc chạy task trong Kế hoạch bên dưới)…"
                 className="w-full resize-none rounded-lg bg-white/[0.03] px-3 py-2.5 text-[13px] leading-relaxed text-zinc-100 placeholder:text-zinc-600 ring-1 ring-white/[0.08] focus:outline-none focus:ring-indigo-400/50 disabled:opacity-50"
               />
 
@@ -352,11 +400,12 @@ export function PipelineView({ live, viewing, onExitViewing, settings, rememberW
                 className="flex w-full flex-wrap gap-1.5 text-left"
                 title="Đổi trong Cài đặt"
               >
-                <Chip icon={<RotateCw className="h-3 w-3" />}>Lặp đến khi LGTM · tối đa {settings.maxRounds}</Chip>
-                <Chip icon={<Workflow className="h-3 w-3" />}>{settings.usePlan ? "Claude lập plan" : "Bỏ plan (tiết kiệm)"}</Chip>
-                <Chip icon={<ShieldCheck className="h-3 w-3" />}>{settings.verifyCmd ? settings.verifyCmd : "Không có lệnh kiểm tra"}</Chip>
+                {project && <Chip icon={<FileCode2 className="h-3 w-3" />}>.quotaflow.json · {project.protectedPaths.length} vùng bảo vệ</Chip>}
+                <Chip icon={<RotateCw className="h-3 w-3" />}>Lặp đến khi LGTM · tối đa {eff.maxRounds}</Chip>
+                <Chip icon={<Workflow className="h-3 w-3" />}>{eff.usePlan ? "Claude lập plan" : "Bỏ plan (tiết kiệm)"}</Chip>
+                <Chip icon={<ShieldCheck className="h-3 w-3" />}>{eff.verifyCmd ? eff.verifyCmd : "Không có lệnh kiểm tra"}</Chip>
                 <Chip icon={<GitCommitHorizontal className="h-3 w-3" />}>
-                  {!settings.autoCommit ? "Không tự commit" : settings.autoPush ? `Commit + push → ${settings.pushBranch}` : "Chỉ commit"}
+                  {!eff.autoCommit ? "Không tự commit" : eff.autoPush ? `Commit + push → ${eff.pushBranch}` : "Chỉ commit"}
                 </Chip>
               </button>
 
@@ -382,9 +431,26 @@ export function PipelineView({ live, viewing, onExitViewing, settings, rememberW
 
           {/* Timeline */}
           <div className="min-h-0 flex-1 overflow-y-auto p-4">
+            {!readOnly && projectError && (
+              <div className="mb-4 rounded-lg bg-rose-500/10 px-3 py-2 text-[11.5px] text-rose-200 ring-1 ring-rose-400/25">{projectError}</div>
+            )}
+            {!readOnly && project && project.plan.length > 0 && (
+              <PlanPanel
+                items={project.plan}
+                runs={runs}
+                workdir={settings.workdir}
+                liveItemId={live.running ? live.planItemId : null}
+                busy={live.running}
+                autoContinue={autoContinue}
+                onToggleAuto={setAutoContinue}
+                onRun={runItem}
+              />
+            )}
             {s.task && (
               <div className="mb-4 rounded-lg bg-white/[0.025] p-3 ring-1 ring-white/[0.05]">
-                <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">Task</div>
+                <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                  Task{s.planItemId ? ` · ${s.planItemId} ${s.planItemTitle ?? ""}` : ""}
+                </div>
                 <div className="whitespace-pre-wrap text-[12.5px] leading-relaxed text-zinc-300">{s.task}</div>
                 {s.branch && (
                   <div className="mt-2 flex items-center gap-1.5 text-[11px] text-zinc-500">

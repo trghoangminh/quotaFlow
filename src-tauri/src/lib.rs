@@ -177,7 +177,8 @@ pub fn run() {
             orchestrator::get_current_run,
             orchestrator::list_runs,
             orchestrator::get_run,
-            orchestrator::delete_run
+            orchestrator::delete_run,
+            orchestrator::read_project_config
         ])
         .build(tauri::generate_context!())
         .expect("error while building QuotaFlow")

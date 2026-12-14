@@ -62,6 +62,108 @@ impl Default for RunOptions {
     }
 }
 
+/// Cấu hình riêng của repo: `<repo>/.quotaflow.json`. Trường nào có sẽ ghi đè cài đặt trong app.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ProjectConfig {
+    pub max_rounds: Option<u8>,
+    pub verify_cmd: Option<String>,
+    pub auto_commit: Option<bool>,
+    pub auto_push: Option<bool>,
+    pub push_branch: Option<String>,
+    pub use_plan: Option<bool>,
+    pub claude_effort: Option<String>,
+    pub claude_model: Option<String>,
+    /// File/thư mục agent không được tự sửa. Chạm vào là dừng, chờ người duyệt.
+    /// "a/b.py" khớp đúng file; "dir/" khớp cả thư mục.
+    pub protected_paths: Vec<String>,
+    /// Ghi chú hiển thị trong app
+    pub note: Option<String>,
+    /// Hàng đợi task của repo, chạy lần lượt
+    pub plan: Vec<PlanItem>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PlanItem {
+    pub id: String,
+    pub title: String,
+    pub task: String,
+    pub use_plan: Option<bool>,
+    pub max_rounds: Option<u8>,
+}
+
+const PROJECT_CONFIG_FILE: &str = ".quotaflow.json";
+
+fn load_project_config(workdir: &str) -> Result<Option<ProjectConfig>, String> {
+    let path = Path::new(workdir).join(PROJECT_CONFIG_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|e| format!("{PROJECT_CONFIG_FILE} sai định dạng: {e}")),
+        Err(_) => Ok(None),
+    }
+}
+
+impl RunOptions {
+    fn apply(&mut self, c: &ProjectConfig) {
+        if let Some(v) = c.max_rounds {
+            self.max_rounds = v;
+        }
+        if let Some(v) = &c.verify_cmd {
+            self.verify_cmd = v.clone();
+        }
+        if let Some(v) = c.auto_commit {
+            self.auto_commit = v;
+        }
+        if let Some(v) = c.auto_push {
+            self.auto_push = v && self.auto_commit;
+        }
+        if let Some(v) = &c.push_branch {
+            self.push_branch = v.clone();
+        }
+        if let Some(v) = c.use_plan {
+            self.use_plan = v;
+        }
+        if let Some(v) = &c.claude_effort {
+            self.claude_effort = v.clone();
+        }
+        if let Some(v) = &c.claude_model {
+            self.claude_model = v.clone();
+        }
+    }
+}
+
+/// Các đường dẫn trong output `git diff --name-status` chạm vào vùng cấm.
+fn protected_hits(name_status: &[String], protected: &[String]) -> Vec<String> {
+    let mut hits = Vec::new();
+    for line in name_status {
+        for path in line.split('\t').skip(1) {
+            let path = path.trim();
+            let hit = protected.iter().any(|p| {
+                let p = p.trim().trim_start_matches("./");
+                if p.is_empty() {
+                    return false;
+                }
+                if let Some(dir) = p.strip_suffix('/') {
+                    path == dir || path.starts_with(&format!("{dir}/"))
+                } else {
+                    path == p || path.starts_with(&format!("{p}/"))
+                }
+            });
+            if hit && !hits.iter().any(|h| h == path) {
+                hits.push(path.to_string());
+            }
+        }
+    }
+    hits
+}
+
+#[tauri::command]
+pub fn read_project_config(workdir: String) -> Result<Option<ProjectConfig>, String> {
+    load_project_config(&workdir)
+}
+
 /// Token Claude của một bước, đọc từ transcript ~/.claude/projects/*/<session>.jsonl
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -119,6 +221,11 @@ pub struct OrchestratorState {
     pub push_branch: String,
     pub verify_cmd: String,
     pub use_plan: bool,
+    pub protected_paths: Vec<String>,
+    /// Đã áp dụng .quotaflow.json của repo
+    pub project_config: bool,
+    pub plan_item_id: Option<String>,
+    pub plan_item_title: Option<String>,
     pub max_rounds: u8,
     pub round: u8,
     pub plan_output: String,
@@ -153,6 +260,7 @@ pub struct RunSummary {
     pub outcome: String,
     pub rounds: usize,
     pub commit_sha: Option<String>,
+    pub plan_item_id: Option<String>,
     pub started_at: i64,
     pub finished_at: Option<i64>,
 }
@@ -659,16 +767,37 @@ pub async fn run_dual_ai(
     workdir: String,
     task: String,
     options: Option<RunOptions>,
+    plan_item: Option<String>,
     app: AppHandle,
 ) -> Result<(), String> {
-    let task = task.trim().to_string();
-    if task.is_empty() {
-        return Err("Chưa nhập task".into());
-    }
     if !Path::new(&workdir).is_dir() {
         return Err(format!("Thư mục không tồn tại: {workdir}"));
     }
     let mut opts = options.unwrap_or_default();
+    let project = load_project_config(&workdir)?;
+    if let Some(c) = &project {
+        opts.apply(c);
+    }
+    let mut task = task.trim().to_string();
+    let mut item: Option<PlanItem> = None;
+    if let Some(id) = plan_item.as_deref() {
+        let found = project
+            .as_ref()
+            .and_then(|c| c.plan.iter().find(|p| p.id == id))
+            .cloned()
+            .ok_or_else(|| format!("Không thấy task '{id}' trong {PROJECT_CONFIG_FILE}"))?;
+        task = found.task.trim().to_string();
+        if let Some(v) = found.use_plan {
+            opts.use_plan = v;
+        }
+        if let Some(v) = found.max_rounds {
+            opts.max_rounds = v;
+        }
+        item = Some(found);
+    }
+    if task.is_empty() {
+        return Err("Chưa nhập task".into());
+    }
     opts.max_rounds = opts.max_rounds.clamp(1, 20);
     opts.push_branch = opts.push_branch.trim().to_string();
     if opts.auto_push && !valid_branch(&opts.push_branch) {
@@ -694,6 +823,10 @@ pub async fn run_dual_ai(
             push_branch: opts.push_branch.clone(),
             verify_cmd: opts.verify_cmd.trim().to_string(),
             use_plan: opts.use_plan,
+            protected_paths: project.as_ref().map(|c| c.protected_paths.clone()).unwrap_or_default(),
+            project_config: project.is_some(),
+            plan_item_id: item.as_ref().map(|i| i.id.clone()),
+            plan_item_title: item.as_ref().map(|i| i.title.clone()),
             max_rounds: opts.max_rounds,
             started_at: now(),
             ..Default::default()
@@ -769,6 +902,7 @@ pub fn list_runs(app: AppHandle) -> Vec<RunSummary> {
             outcome: s.outcome,
             rounds: s.rounds.len(),
             commit_sha: s.commit_sha,
+            plan_item_id: s.plan_item_id,
             started_at: s.started_at,
             finished_at: s.finished_at,
         })
@@ -955,6 +1089,21 @@ async fn execute(ui: &mut Ui<'_>, opts: &RunOptions, cancel: &AtomicBool) -> Res
             let cur = ui.cur();
             cur.changed_files = files.clone();
             cur.diff_stat = stat.trim().to_string();
+        }
+
+        let hits = protected_hits(&files, &ui.s.protected_paths);
+        if !hits.is_empty() {
+            let cur = ui.cur();
+            cur.status = "protected".into();
+            cur.finished_at = Some(now());
+            ui.s.phase = "needs_attention".into();
+            ui.s.outcome = "needs_attention".into();
+            ui.s.error = Some(format!(
+                "Codex đã sửa file được bảo vệ ({}), cần bạn duyệt. Không review/commit tự động; thay đổi vẫn nằm trong working tree.",
+                hits.join(", ")
+            ));
+            ui.emit();
+            return Ok(());
         }
 
         if diff.trim().is_empty() {
@@ -1210,6 +1359,29 @@ mod tests {
         assert_eq!(parse_codex_tokens(out), Some(26428));
         assert_eq!(parse_codex_session(out).as_deref(), Some("01a2-xyz"));
         assert_eq!(parse_codex_tokens("không có"), None);
+    }
+
+    #[test]
+    fn protected_paths_match() {
+        let files = vec![
+            "M\trcagent/prompts.py".to_string(),
+            "A\tdocs/x.md".to_string(),
+            "R100\tlog/a.txt\tlogs2/a.txt".to_string(),
+        ];
+        let prot = vec!["rcagent/prompts.py".to_string(), "log/".to_string(), ".env".to_string()];
+        assert_eq!(protected_hits(&files, &prot), vec!["rcagent/prompts.py", "log/a.txt"]);
+        assert!(protected_hits(&["M\trcagent/prompts_v2.py".to_string()], &prot).is_empty());
+        assert!(protected_hits(&["M\t.env.example".to_string()], &prot).is_empty());
+    }
+
+    #[test]
+    fn project_config_overrides() {
+        let c: ProjectConfig = serde_json::from_str(r#"{"verifyCmd":"make test","maxRounds":5,"protectedPaths":["a"]}"#).unwrap();
+        let mut o = RunOptions::default();
+        o.apply(&c);
+        assert_eq!(o.verify_cmd, "make test");
+        assert_eq!(o.max_rounds, 5);
+        assert_eq!(o.push_branch, "main");
     }
 
     #[test]

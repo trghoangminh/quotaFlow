@@ -1,5 +1,5 @@
 import { useCallback, useState } from "react";
-import { RunOptions } from "../types/quota";
+import { ProjectConfig, RunOptions } from "../types/quota";
 
 export interface Settings extends RunOptions {
   workdir: string;
@@ -52,6 +52,24 @@ export function useSettings() {
   }, []);
 
   return { settings, update, rememberWorkdir };
+}
+
+/** Cài đặt hiệu lực = cài đặt app, ghi đè bởi .quotaflow.json của repo (giống backend). */
+export function effectiveOptions(s: Settings, c: ProjectConfig | null): RunOptions {
+  const o = toRunOptions(s);
+  if (!c) return o;
+  const pick = <T,>(v: T | null | undefined, d: T): T => (v === null || v === undefined ? d : v);
+  const autoCommit = pick(c.autoCommit, o.autoCommit);
+  return {
+    maxRounds: pick(c.maxRounds, o.maxRounds),
+    verifyCmd: pick(c.verifyCmd, o.verifyCmd),
+    autoCommit,
+    autoPush: pick(c.autoPush, o.autoPush) && autoCommit,
+    pushBranch: pick(c.pushBranch, o.pushBranch),
+    usePlan: pick(c.usePlan, o.usePlan),
+    claudeEffort: pick(c.claudeEffort, o.claudeEffort),
+    claudeModel: pick(c.claudeModel, o.claudeModel),
+  };
 }
 
 export function toRunOptions(s: Settings): RunOptions {

@@ -51,7 +51,8 @@ export type RoundStatus =
   | "lgtm"
   | "changes"
   | "verify_failed"
-  | "no_changes";
+  | "no_changes"
+  | "protected";
 
 export interface TokenUsage {
   input: number;
@@ -86,6 +87,10 @@ export interface OrchestratorState {
   pushBranch: string;
   verifyCmd: string;
   usePlan: boolean;
+  protectedPaths: string[];
+  projectConfig: boolean;
+  planItemId: string | null;
+  planItemTitle: string | null;
   maxRounds: number;
   round: number;
   planOutput: string;
@@ -108,8 +113,31 @@ export interface RunSummary {
   outcome: RunOutcome;
   rounds: number;
   commitSha: string | null;
+  planItemId: string | null;
   startedAt: number;
   finishedAt: number | null;
+}
+
+export interface PlanItem {
+  id: string;
+  title: string;
+  task: string;
+  usePlan?: boolean | null;
+  maxRounds?: number | null;
+}
+
+export interface ProjectConfig {
+  maxRounds?: number | null;
+  verifyCmd?: string | null;
+  autoCommit?: boolean | null;
+  autoPush?: boolean | null;
+  pushBranch?: string | null;
+  usePlan?: boolean | null;
+  claudeEffort?: string | null;
+  claudeModel?: string | null;
+  protectedPaths: string[];
+  note?: string | null;
+  plan: PlanItem[];
 }
 
 export interface RunOptions {
