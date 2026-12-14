@@ -22,6 +22,8 @@ const CANCELLED: &str = "Đã huỷ theo yêu cầu";
 const MAX_DIFF_BYTES: usize = 60_000;
 /// Claude chỉ được đọc: giảm định nghĩa tool nạp vào context và đảm bảo không sửa file.
 const CLAUDE_TOOLS: &str = "Read,Grep,Glob";
+/// Khi Claude làm vai code.
+const CLAUDE_WRITE_TOOLS: &str = "Read,Grep,Glob,Edit,Write";
 /// Giới hạn mỗi luồng output giữ trong bộ nhớ/UI (byte).
 const MAX_LOG_BYTES: usize = 400_000;
 
@@ -45,6 +47,10 @@ pub struct RunOptions {
     pub claude_effort: String,
     /// Model Claude (vd: sonnet, opus, haiku); rỗng = mặc định
     pub claude_model: String,
+    /// Ai làm từng vai: "claude" | "codex"
+    pub planner: String,
+    pub coder: String,
+    pub reviewer: String,
 }
 
 impl Default for RunOptions {
@@ -58,6 +64,9 @@ impl Default for RunOptions {
             use_plan: false,
             claude_effort: "medium".into(),
             claude_model: String::new(),
+            planner: "claude".into(),
+            coder: "codex".into(),
+            reviewer: "claude".into(),
         }
     }
 }
@@ -74,6 +83,9 @@ pub struct ProjectConfig {
     pub use_plan: Option<bool>,
     pub claude_effort: Option<String>,
     pub claude_model: Option<String>,
+    pub planner: Option<String>,
+    pub coder: Option<String>,
+    pub reviewer: Option<String>,
     /// File/thư mục agent không được tự sửa. Chạm vào là dừng, chờ người duyệt.
     /// "a/b.py" khớp đúng file; "dir/" khớp cả thư mục.
     pub protected_paths: Vec<String>,
@@ -91,6 +103,9 @@ pub struct PlanItem {
     pub task: String,
     pub use_plan: Option<bool>,
     pub max_rounds: Option<u8>,
+    pub planner: Option<String>,
+    pub coder: Option<String>,
+    pub reviewer: Option<String>,
 }
 
 const PROJECT_CONFIG_FILE: &str = ".quotaflow.json";
@@ -130,6 +145,47 @@ impl RunOptions {
         }
         if let Some(v) = &c.claude_model {
             self.claude_model = v.clone();
+        }
+        self.set_roles(&c.planner, &c.coder, &c.reviewer);
+    }
+
+    fn set_roles(&mut self, planner: &Option<String>, coder: &Option<String>, reviewer: &Option<String>) {
+        if let Some(v) = planner {
+            self.planner = v.clone();
+        }
+        if let Some(v) = coder {
+            self.coder = v.clone();
+        }
+        if let Some(v) = reviewer {
+            self.reviewer = v.clone();
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Agent {
+    Claude,
+    Codex,
+}
+
+impl Agent {
+    fn parse(v: &str) -> Result<Agent, String> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "claude" | "" => Ok(Agent::Claude),
+            "codex" => Ok(Agent::Codex),
+            other => Err(format!("Vai trò không hợp lệ: '{other}' (chỉ nhận claude hoặc codex)")),
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Agent::Claude => "Claude",
+            Agent::Codex => "Codex",
+        }
+    }
+    fn id(self) -> &'static str {
+        match self {
+            Agent::Claude => "claude",
+            Agent::Codex => "codex",
         }
     }
 }
@@ -195,7 +251,7 @@ pub struct RoundState {
     pub review_output: String,
     pub changed_files: Vec<String>,
     pub diff_stat: String,
-    /// Codex tự báo ("tokens used")
+    /// Token của lượt code (Codex: "tokens used"; Claude: input mới + output)
     pub code_tokens: Option<u64>,
     pub review_tokens: Option<TokenUsage>,
     /// Vòng này Codex/Claude được nối tiếp phiên cũ (không đọc lại repo từ đầu)
@@ -221,6 +277,10 @@ pub struct OrchestratorState {
     pub push_branch: String,
     pub verify_cmd: String,
     pub use_plan: bool,
+    /// Ai làm từng vai trong lượt chạy này: "claude" | "codex"
+    pub planner: String,
+    pub coder: String,
+    pub reviewer: String,
     pub protected_paths: Vec<String>,
     /// Đã áp dụng .quotaflow.json của repo
     pub project_config: bool,
@@ -552,14 +612,19 @@ fn shell_invocation(cmd: &str) -> (&'static str, Vec<String>) {
     }
 }
 
-fn claude_args(opts: &RunOptions, session: &str, resume: bool, prompt: &str) -> Vec<String> {
+/// `write`: cho Claude sửa file (Edit/Write, tự chấp nhận). Không cấp Bash: test do lệnh kiểm tra của app chạy.
+fn claude_args_mode(opts: &RunOptions, session: &str, resume: bool, prompt: &str, write: bool) -> Vec<String> {
     let mut a: Vec<String> = vec![
         "-p".into(),
         "--tools".into(),
-        CLAUDE_TOOLS.into(),
+        if write { CLAUDE_WRITE_TOOLS } else { CLAUDE_TOOLS }.into(),
         "--strict-mcp-config".into(),
         "--disable-slash-commands".into(),
     ];
+    if write {
+        a.push("--permission-mode".into());
+        a.push("acceptEdits".into());
+    }
     let effort = opts.claude_effort.trim();
     if !effort.is_empty() {
         a.push("--effort".into());
@@ -697,26 +762,26 @@ fn code_prompt(task: &str, plan: &str, round: u8, feedback: &str) -> String {
         if plan.trim().is_empty() {
             format!("Triển khai task sau trong repo này. Tự đọc code liên quan rồi làm.\n{rules}\n\n## Task\n{task}")
         } else {
-            format!("Triển khai task sau trong repo này theo kế hoạch đã duyệt.\n{rules}\n\n## Task\n{task}\n\n## Kế hoạch (Claude)\n{plan}")
+            format!("Triển khai task sau trong repo này theo kế hoạch đã duyệt.\n{rules}\n\n## Task\n{task}\n\n## Kế hoạch\n{plan}")
         }
     } else {
         format!(
             "Đây là vòng sửa thứ {round}. Reviewer/kiểm tra tự động chưa duyệt thay đổi hiện có trong working tree. \
-Sửa ĐÚNG các điểm trong feedback, giữ nguyên phần đã đúng.\n{rules}\n\n## Task\n{task}\n\n## Kế hoạch (Claude)\n{plan}\n\n## Feedback cần xử lý\n{feedback}"
+Sửa ĐÚNG các điểm trong feedback, giữ nguyên phần đã đúng.\n{rules}\n\n## Task\n{task}\n\n## Kế hoạch\n{plan}\n\n## Feedback cần xử lý\n{feedback}"
         )
     }
 }
 
-const REVIEW_PROMPT: &str = "Bạn là reviewer khó tính. Stdin chứa task, kế hoạch, kết quả kiểm tra và git diff (so với commit gốc) do Codex tạo. \
+const REVIEW_PROMPT: &str = "Bạn là reviewer khó tính. Ngữ cảnh kèm theo chứa task, kế hoạch, kết quả kiểm tra và git diff (so với commit gốc) do agent code tạo. \
 Bạn được đọc file trong repo để đối chiếu. Đánh giá: đã làm đúng và đủ task chưa, bug, regression, edge case, vi phạm AGENTS.md/CLAUDE.md, rủi ro bảo mật, \
 và TEST: thay đổi hành vi mà không có test tương ứng (hoặc test không thực sự kiểm tra hành vi mới, thiếu trường hợp lỗi/biên quan trọng) thì phải trả CHANGES và nêu test cần thêm.\n\
 ĐỊNH DẠNG BẮT BUỘC (tiếng Việt):\n\
 Dòng 1: đúng một trong hai `VERDICT: LGTM` hoặc `VERDICT: CHANGES`.\n\
 Nếu LGTM: dòng 2 là `COMMIT: <commit message ngắn kiểu Conventional Commits, tiếng Việt>`, sau đó tóm tắt 1-3 dòng.\n\
 Nếu CHANGES: liệt kê từng vấn đề cần sửa (file, vị trí, cách sửa). Chỉ nêu vấn đề thật ảnh hưởng tính đúng đắn/an toàn/yêu cầu task, không nêu sở thích phong cách.\n\
-Tiết kiệm: diff đã có đủ trong stdin; chỉ mở file khi thật sự cần thêm ngữ cảnh. Trả lời ngắn.";
+Tiết kiệm: diff đã có đủ trong ngữ cảnh kèm theo; chỉ mở file khi thật sự cần thêm ngữ cảnh. Trả lời ngắn.";
 
-const REVIEW_FOLLOWUP_PROMPT: &str = "Codex đã sửa theo feedback trước của bạn. Stdin chứa kết quả kiểm tra và phần diff THAY ĐỔI kể từ vòng trước. \
+const REVIEW_FOLLOWUP_PROMPT: &str = "Agent code đã sửa theo feedback trước của bạn. Ngữ cảnh kèm theo chứa kết quả kiểm tra và phần diff THAY ĐỔI kể từ vòng trước. \
 Đánh giá lại TOÀN BỘ thay đổi (vòng trước + phần mới) và trả lời đúng ĐỊNH DẠNG BẮT BUỘC như lần trước (dòng 1 là VERDICT). Trả lời ngắn.";
 
 fn parse_review(review: &str) -> (bool, Option<String>) {
@@ -797,12 +862,16 @@ pub async fn run_dual_ai(
         if let Some(v) = found.max_rounds {
             opts.max_rounds = v;
         }
+        opts.set_roles(&found.planner, &found.coder, &found.reviewer);
         item = Some(found);
     }
     if task.is_empty() {
         return Err("Chưa nhập task".into());
     }
     opts.max_rounds = opts.max_rounds.clamp(1, 20);
+    let planner = Agent::parse(&opts.planner)?;
+    let coder = Agent::parse(&opts.coder)?;
+    let reviewer = Agent::parse(&opts.reviewer)?;
     opts.push_branch = opts.push_branch.trim().to_string();
     if opts.auto_push && !valid_branch(&opts.push_branch) {
         return Err(format!("Tên nhánh push không hợp lệ: '{}'", opts.push_branch));
@@ -827,6 +896,9 @@ pub async fn run_dual_ai(
             push_branch: opts.push_branch.clone(),
             verify_cmd: opts.verify_cmd.trim().to_string(),
             use_plan: opts.use_plan,
+            planner: planner.id().into(),
+            coder: coder.id().into(),
+            reviewer: reviewer.id().into(),
             protected_paths: project.as_ref().map(|c| c.protected_paths.clone()).unwrap_or_default(),
             project_config: project.is_some(),
             plan_item_id: item.as_ref().map(|i| i.id.clone()),
@@ -838,7 +910,8 @@ pub async fn run_dual_ai(
     );
     ui.emit();
 
-    let result = execute(&mut ui, &opts, cancel).await;
+    let roles = Roles { planner, coder, reviewer };
+    let result = execute(&mut ui, &opts, roles, cancel).await;
 
     if let Err(e) = &result {
         let cancelled = e == CANCELLED;
@@ -968,7 +1041,147 @@ fn notify_finished(app: &AppHandle, s: &OrchestratorState) {
 // Luồng chính
 // ---------------------------------------------------------------------------
 
-async fn execute(ui: &mut Ui<'_>, opts: &RunOptions, cancel: &AtomicBool) -> Result<(), String> {
+#[derive(Debug, Clone, Copy)]
+struct Roles {
+    planner: Agent,
+    coder: Agent,
+    reviewer: Agent,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    Plan,
+    Code,
+    Review,
+}
+
+struct AgentOut {
+    ok: bool,
+    /// Câu trả lời cuối (Claude: stdout; Codex: --output-last-message)
+    text: String,
+    detail: String,
+    tokens: TokenUsage,
+    session: Option<String>,
+}
+
+fn slot_buf<'b>(ui: &'b mut Ui<'_>, slot: Slot) -> &'b mut String {
+    match slot {
+        Slot::Plan => &mut ui.s.plan_output,
+        Slot::Code => &mut ui.cur().code_output,
+        Slot::Review => &mut ui.cur().review_output,
+    }
+}
+
+/// Chạy một agent cho một vai. Plan/review chỉ đọc, code được ghi trong workspace.
+/// `resume`: nối tiếp phiên cũ của chính agent đó. `context` gửi kèm (Claude qua stdin, Codex nối vào prompt).
+#[allow(clippy::too_many_arguments)]
+async fn run_agent(
+    ui: &mut Ui<'_>,
+    opts: &RunOptions,
+    who: Agent,
+    slot: Slot,
+    resume: Option<String>,
+    prompt: &str,
+    context: Option<String>,
+    cancel: &AtomicBool,
+) -> Result<AgentOut, String> {
+    let wd = ui.s.workdir.clone();
+    let write = slot == Slot::Code;
+    match who {
+        Agent::Claude => {
+            let (sid, resumed) = match resume {
+                Some(s) => (s, true),
+                None => (uuid::Uuid::new_v4().to_string(), false),
+            };
+            let before = if resumed { claude_usage(&sid) } else { TokenUsage::default() };
+            let args = claude_args_mode(opts, &sid, resumed, prompt, write);
+            let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+            let out = run_streaming("claude", &arg_refs, &wd, context, cancel, |is_err, line| {
+                if !is_err {
+                    push_line(slot_buf(ui, slot), line);
+                    ui.tick();
+                }
+            })
+            .await?;
+            Ok(AgentOut {
+                ok: out.ok,
+                text: out.stdout.clone(),
+                detail: out.detail(),
+                tokens: claude_usage(&sid).minus(before),
+                session: Some(sid),
+            })
+        }
+        Agent::Codex => {
+            let sandbox = if write { "workspace-write" } else { "read-only" };
+            let last_file = std::env::temp_dir().join(format!("quotaflow-codex-{}.txt", uuid::Uuid::new_v4()));
+            let last = last_file.to_string_lossy().to_string();
+            let full_prompt = match &context {
+                Some(c) => format!("{prompt}\n\n{c}"),
+                None => prompt.to_string(),
+            };
+            let mut args: Vec<String> = vec!["exec".into()];
+            match &resume {
+                Some(sid) => {
+                    args.extend([
+                        "resume".into(),
+                        "-c".into(),
+                        format!("sandbox_mode=\"{sandbox}\""),
+                        "-o".into(),
+                        last.clone(),
+                        sid.clone(),
+                    ]);
+                }
+                None => {
+                    args.extend(["--sandbox".into(), sandbox.into(), "-o".into(), last.clone()]);
+                }
+            }
+            args.push(full_prompt);
+            let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+            // Đọc token/session ngay trên luồng (log có thể bị cắt khi quá dài).
+            let mut next_is_tokens = false;
+            let mut tokens: Option<u64> = None;
+            let mut session_seen: Option<String> = None;
+            let out = run_streaming("codex", &arg_refs, &wd, None, cancel, |_, line| {
+                if next_is_tokens {
+                    next_is_tokens = false;
+                    if let Some(v) = parse_codex_tokens(&format!("tokens used\n{line}")) {
+                        tokens = Some(v);
+                    }
+                } else if line.trim().eq_ignore_ascii_case("tokens used") {
+                    next_is_tokens = true;
+                } else if session_seen.is_none() {
+                    session_seen = parse_codex_session(line);
+                }
+                if slot == Slot::Code {
+                    push_line(slot_buf(ui, slot), line);
+                    ui.tick();
+                }
+            })
+            .await?;
+            let text = std::fs::read_to_string(&last_file).unwrap_or_default();
+            let _ = std::fs::remove_file(&last_file);
+            if slot != Slot::Code {
+                // Plan/review: chỉ hiện câu trả lời cuối, không hiện log thao tác.
+                let buf = slot_buf(ui, slot);
+                buf.clear();
+                push_line(buf, text.trim());
+                ui.emit();
+            }
+            Ok(AgentOut {
+                ok: out.ok,
+                text,
+                detail: format!("(exit {:?}) {}", out.code, out.detail()),
+                tokens: TokenUsage {
+                    input: tokens.unwrap_or(0),
+                    ..Default::default()
+                },
+                session: session_seen.or(resume),
+            })
+        }
+    }
+}
+
+async fn execute(ui: &mut Ui<'_>, opts: &RunOptions, roles: Roles, cancel: &AtomicBool) -> Result<(), String> {
     let wd = ui.s.workdir.clone();
     let task = ui.s.task.clone();
 
@@ -987,28 +1200,19 @@ async fn execute(ui: &mut Ui<'_>, opts: &RunOptions, cancel: &AtomicBool) -> Res
     ui.s.branch = git(&wd, &["rev-parse", "--abbrev-ref", "HEAD"]).await?;
     let base = ui.s.base_sha.clone();
 
-    // --- Plan (Claude, chỉ đọc) — tuỳ chọn ---
+    // --- Plan (chỉ đọc) — tuỳ chọn ---
     let mut plan = String::new();
     if opts.use_plan {
         ui.set_phase("plan");
-        let session = uuid::Uuid::new_v4().to_string();
-        let args = claude_args(opts, &session, false, &plan_prompt(&task));
-        let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-        let out = run_streaming("claude", &arg_refs, &wd, None, cancel, |is_err, line| {
-            if !is_err {
-                push_line(&mut ui.s.plan_output, line);
-                ui.tick();
-            }
-        })
-        .await?;
-        ui.s.plan_tokens = Some(claude_usage(&session));
+        let out = run_agent(ui, opts, roles.planner, Slot::Plan, None, &plan_prompt(&task), None, cancel).await?;
+        ui.s.plan_tokens = Some(out.tokens);
         if !out.ok {
-            return Err(format!("Claude (plan) lỗi: {}", out.detail()));
+            return Err(format!("{} (plan) lỗi: {}", roles.planner.name(), out.detail));
         }
-        plan = if out.stdout.is_empty() {
+        plan = if out.text.trim().is_empty() {
             ui.s.plan_output.clone()
         } else {
-            out.stdout.clone()
+            out.text
         };
         ui.s.plan_output = plan.clone();
         ui.emit();
@@ -1016,7 +1220,7 @@ async fn execute(ui: &mut Ui<'_>, opts: &RunOptions, cancel: &AtomicBool) -> Res
 
     // --- Vòng code → kiểm tra → review ---
     let mut feedback = String::new();
-    let mut codex_session: Option<String> = None;
+    let mut code_session: Option<String> = None;
     let mut review_session: Option<String> = None;
     let mut prev_tree: Option<String> = None;
 
@@ -1033,57 +1237,24 @@ async fn execute(ui: &mut Ui<'_>, opts: &RunOptions, cancel: &AtomicBool) -> Res
         });
         ui.set_phase("code");
 
-        // Code (Codex, chỉ ghi trong workspace, không mạng). Vòng sau nối tiếp phiên cũ.
-        let resume_codex = codex_session.clone().filter(|_| r > 1);
-        let (args, resumed): (Vec<String>, bool) = match &resume_codex {
-            Some(sid) => (
-                vec![
-                    "exec".into(),
-                    "resume".into(),
-                    "-c".into(),
-                    "sandbox_mode=\"workspace-write\"".into(),
-                    sid.clone(),
-                    code_followup_prompt(r, &feedback),
-                ],
-                true,
-            ),
-            None => (
-                vec![
-                    "exec".into(),
-                    "--sandbox".into(),
-                    "workspace-write".into(),
-                    code_prompt(&task, &plan, r, &feedback),
-                ],
-                false,
-            ),
+        // Code (chỉ ghi trong workspace). Vòng sau nối tiếp phiên cũ.
+        let resume = code_session.clone().filter(|_| r > 1);
+        let prompt = if resume.is_some() {
+            code_followup_prompt(r, &feedback)
+        } else {
+            code_prompt(&task, &plan, r, &feedback)
         };
-        ui.cur().resumed = resumed;
-        let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-        // Đọc token/session ngay trên luồng (log có thể bị cắt khi quá dài).
-        let mut next_is_tokens = false;
-        let mut tokens: Option<u64> = None;
-        let mut session_seen: Option<String> = None;
-        let out = run_streaming("codex", &arg_refs, &wd, None, cancel, |_, line| {
-            if next_is_tokens {
-                next_is_tokens = false;
-                if let Some(v) = parse_codex_tokens(&format!("tokens used\n{line}")) {
-                    tokens = Some(v);
-                }
-            } else if line.trim().eq_ignore_ascii_case("tokens used") {
-                next_is_tokens = true;
-            } else if session_seen.is_none() {
-                session_seen = parse_codex_session(line);
-            }
-            push_line(&mut ui.cur().code_output, line);
-            ui.tick();
-        })
-        .await?;
-        ui.cur().code_tokens = tokens;
-        if codex_session.is_none() {
-            codex_session = session_seen;
+        ui.cur().resumed = resume.is_some();
+        let out = run_agent(ui, opts, roles.coder, Slot::Code, resume.clone(), &prompt, None, cancel).await?;
+        if !out.ok && resume.is_some() {
+            return Err(format!("{} (code, nối phiên) lỗi: {}", roles.coder.name(), out.detail));
         }
         if !out.ok {
-            return Err(format!("Codex lỗi (exit {:?}): {}", out.code, out.detail()));
+            return Err(format!("{} (code) lỗi: {}", roles.coder.name(), out.detail));
+        }
+        ui.cur().code_tokens = Some(out.tokens.input + out.tokens.output).filter(|v| *v > 0);
+        if code_session.is_none() {
+            code_session = out.session;
         }
 
         // Thu diff so với commit gốc (tính cả file mới)
@@ -1114,7 +1285,8 @@ async fn execute(ui: &mut Ui<'_>, opts: &RunOptions, cancel: &AtomicBool) -> Res
             ui.s.phase = "needs_attention".into();
             ui.s.outcome = "needs_attention".into();
             ui.s.error = Some(format!(
-                "Codex đã sửa file được bảo vệ ({}), cần bạn duyệt. Không review/commit tự động; thay đổi vẫn nằm trong working tree.",
+                "{} đã sửa file được bảo vệ ({}), cần bạn duyệt. Không review/commit tự động; thay đổi vẫn nằm trong working tree.",
+                roles.coder.name(),
                 hits.join(", ")
             ));
             ui.emit();
@@ -1127,12 +1299,12 @@ async fn execute(ui: &mut Ui<'_>, opts: &RunOptions, cancel: &AtomicBool) -> Res
             cur.finished_at = Some(now());
             ui.s.phase = "needs_attention".into();
             ui.s.outcome = "needs_attention".into();
-            ui.s.error = Some("Codex không tạo ra thay đổi nào. Xem output vòng này để biết lý do.".into());
+            ui.s.error = Some(format!("{} không tạo ra thay đổi nào. Xem output vòng này để biết lý do.", roles.coder.name()));
             ui.emit();
             return Ok(());
         }
 
-        // Kiểm tra tự động (tuỳ chọn) — lỗi thì gửi thẳng cho Codex, không tốn lượt Claude
+        // Kiểm tra tự động (tuỳ chọn) — lỗi thì gửi thẳng cho bên code, không tốn lượt review
         let mut verify_note = "Không cấu hình lệnh kiểm tra.".to_string();
         if !ui.s.verify_cmd.is_empty() {
             let vcmd = ui.s.verify_cmd.clone();
@@ -1161,14 +1333,14 @@ async fn execute(ui: &mut Ui<'_>, opts: &RunOptions, cancel: &AtomicBool) -> Res
             verify_note = format!("Lệnh kiểm tra `{vcmd}` PASS.");
         }
 
-        // Review (Claude, chỉ đọc). Vòng sau nối tiếp phiên review cũ và chỉ gửi phần diff mới.
+        // Review (chỉ đọc). Vòng sau nối tiếp phiên review cũ và chỉ gửi phần diff mới.
         ui.cur().status = "review".into();
         ui.set_phase("review");
         let incremental = match (&review_session, &prev_tree, &tree) {
             (Some(_), Some(prev), Some(cur)) => git(&wd, &["diff", prev, cur]).await.ok(),
             _ => None,
         };
-        let mut review: Option<(bool, String, TokenUsage)> = None;
+        let mut review: Option<AgentOut> = None;
 
         if let (Some(sid), Some(inc)) = (review_session.clone(), incremental) {
             let context = format!(
@@ -1177,19 +1349,10 @@ async fn execute(ui: &mut Ui<'_>, opts: &RunOptions, cancel: &AtomicBool) -> Res
                 files = files.join("\n"),
                 inc = truncate_bytes(&inc, MAX_DIFF_BYTES),
             );
-            let before = claude_usage(&sid);
-            let args = claude_args(opts, &sid, true, REVIEW_FOLLOWUP_PROMPT);
-            let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-            let out = run_streaming("claude", &arg_refs, &wd, Some(context), cancel, |is_err, line| {
-                if !is_err {
-                    push_line(&mut ui.cur().review_output, line);
-                    ui.tick();
-                }
-            })
-            .await?;
+            let out = run_agent(ui, opts, roles.reviewer, Slot::Review, Some(sid), REVIEW_FOLLOWUP_PROMPT, Some(context), cancel).await?;
             if out.ok {
                 ui.cur().resumed = true;
-                review = Some((true, out.stdout.clone(), claude_usage(&sid).minus(before)));
+                review = Some(out);
             } else {
                 // không resume được: làm lại review đầy đủ ở phiên mới
                 ui.cur().review_output.clear();
@@ -1197,7 +1360,6 @@ async fn execute(ui: &mut Ui<'_>, opts: &RunOptions, cancel: &AtomicBool) -> Res
         }
 
         if review.is_none() {
-            let sid = uuid::Uuid::new_v4().to_string();
             let plan_section = if plan.trim().is_empty() {
                 String::new()
             } else {
@@ -1211,28 +1373,21 @@ async fn execute(ui: &mut Ui<'_>, opts: &RunOptions, cancel: &AtomicBool) -> Res
                 files = files.join("\n"),
                 diff = truncate_bytes(&diff, MAX_DIFF_BYTES),
             );
-            let args = claude_args(opts, &sid, false, REVIEW_PROMPT);
-            let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-            let out = run_streaming("claude", &arg_refs, &wd, Some(context), cancel, |is_err, line| {
-                if !is_err {
-                    push_line(&mut ui.cur().review_output, line);
-                    ui.tick();
-                }
-            })
-            .await?;
+            let out = run_agent(ui, opts, roles.reviewer, Slot::Review, None, REVIEW_PROMPT, Some(context), cancel).await?;
             if !out.ok {
-                return Err(format!("Claude (review) lỗi: {}", out.detail()));
+                return Err(format!("{} (review) lỗi: {}", roles.reviewer.name(), out.detail));
             }
-            review_session = Some(sid.clone());
-            review = Some((false, out.stdout.clone(), claude_usage(&sid)));
+            review_session = out.session.clone();
+            review = Some(out);
         }
 
-        let (_, review_text, usage) = review.expect("review set");
-        let review_text = if review_text.is_empty() {
+        let review = review.expect("review set");
+        let review_text = if review.text.trim().is_empty() {
             ui.cur().review_output.clone()
         } else {
-            review_text
+            review.text
         };
+        let usage = review.tokens;
         prev_tree = tree;
         let (lgtm, commit_msg) = parse_review(&review_text);
         {
@@ -1271,6 +1426,7 @@ async fn execute(ui: &mut Ui<'_>, opts: &RunOptions, cancel: &AtomicBool) -> Res
     ui.emit();
     Ok(())
 }
+
 
 /// Kết quả bước commit/push: xong, hoặc hook commit chặn -> trả log để Codex sửa ở vòng sau.
 enum Finalize {

@@ -38,8 +38,28 @@ export function SettingsView({ settings, update }: { settings: Settings; update:
       <div className="flex-1 overflow-y-auto p-6">
         <div className="max-w-3xl rounded-xl bg-[#0E1016] px-5 ring-1 ring-white/[0.06]">
           <Row
+            title="Phân vai"
+            desc="Chọn ai lập plan, ai viết code, ai review. Mặc định Claude plan/review, Codex code. Đổi khi một bên hết quota hoặc muốn góc nhìn khác. Bên review luôn chỉ đọc; Claude khi code chỉ có Read/Grep/Glob/Edit/Write (không có Bash), Codex chạy trong sandbox workspace-write. .quotaflow.json (planner/coder/reviewer) có thể ghi đè, cả cho từng task."
+          >
+            <div className="flex gap-2">
+              {(["planner", "coder", "reviewer"] as const).map((role) => (
+                <label key={role} className="flex flex-col gap-1 text-[10.5px] text-zinc-500">
+                  {role === "planner" ? "Plan" : role === "coder" ? "Code" : "Review"}
+                  <select
+                    value={settings[role]}
+                    onChange={(e) => update({ [role]: e.target.value as "claude" | "codex" })}
+                    className={`${input} w-24`}
+                  >
+                    <option value="claude">Claude</option>
+                    <option value="codex">Codex</option>
+                  </select>
+                </label>
+              ))}
+            </div>
+          </Row>
+          <Row
             title="Giới hạn an toàn số vòng"
-            desc="Vòng code → review lặp đến khi Claude trả LGTM. Giới hạn này chỉ để dừng lại nếu hai bên mãi không thống nhất, tránh đốt hết quota."
+            desc="Vòng code → review lặp đến khi reviewer trả LGTM. Giới hạn này chỉ để dừng lại nếu hai bên mãi không thống nhất, tránh đốt hết quota."
           >
             <input
               type="number"
@@ -51,8 +71,8 @@ export function SettingsView({ settings, update }: { settings: Settings; update:
             />
           </Row>
           <Row
-            title="Claude lập kế hoạch trước"
-            desc="Tắt để tiết kiệm: Codex tự đọc code và làm, Claude chỉ review. Nên bật cho task lớn hoặc mơ hồ."
+            title="Lập kế hoạch trước"
+            desc="Tắt để tiết kiệm: bên code tự đọc repo và làm, bên review chỉ review. Nên bật cho task lớn hoặc mơ hồ."
           >
             <Toggle on={settings.usePlan} onChange={(v) => update({ usePlan: v })} />
           </Row>

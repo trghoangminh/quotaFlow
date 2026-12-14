@@ -19,7 +19,12 @@ export const DEFAULT_SETTINGS: Settings = {
   usePlan: false,
   claudeEffort: "medium",
   claudeModel: "",
+  planner: "claude",
+  coder: "codex",
+  reviewer: "claude",
 };
+
+export const AGENT_LABEL = { claude: "Claude", codex: "Codex" } as const;
 
 function load(): Settings {
   try {
@@ -69,6 +74,9 @@ export function effectiveOptions(s: Settings, c: ProjectConfig | null): RunOptio
     usePlan: pick(c.usePlan, o.usePlan),
     claudeEffort: pick(c.claudeEffort, o.claudeEffort),
     claudeModel: pick(c.claudeModel, o.claudeModel),
+    planner: pick(c.planner, o.planner),
+    coder: pick(c.coder, o.coder),
+    reviewer: pick(c.reviewer, o.reviewer),
   };
 }
 
@@ -82,5 +90,8 @@ export function toRunOptions(s: Settings): RunOptions {
     usePlan: s.usePlan,
     claudeEffort: s.claudeEffort,
     claudeModel: s.claudeModel,
+    planner: s.planner,
+    coder: s.coder,
+    reviewer: s.reviewer,
   };
 }

@@ -25,10 +25,15 @@ import {
   XCircle,
 } from "lucide-react";
 import { OrchestratorState, ProjectConfig, RoundState, RunSummary } from "../types/quota";
-import { effectiveOptions, Settings, toRunOptions } from "../lib/settings";
+import { AGENT_LABEL, effectiveOptions, Settings, toRunOptions } from "../lib/settings";
 import { PlanPanel, planItemStatus } from "../components/PlanPanel";
 import { claudeFresh, fmtTokens, formatDuration, OUTCOME_META, projectName, shortSha } from "../lib/format";
 import { TokenUsage } from "../types/quota";
+
+/** Lượt chạy cũ (trước khi có đổi vai) không có trường vai: mặc định Codex code, Claude plan/review. */
+function rolesOf(s: OrchestratorState) {
+  return { planner: s.planner || "claude", coder: s.coder || "codex", reviewer: s.reviewer || "claude" } as const;
+}
 
 function claudeTok(u: TokenUsage | null | undefined): string | undefined {
   if (!u) return undefined;
@@ -60,9 +65,11 @@ function roundSteps(s: OrchestratorState, r: RoundState, isLast: boolean): Step[
   const failedHere = isLast && !s.running && (s.outcome === "error" || s.outcome === "cancelled");
   const live = isLast && s.running;
   const steps: Step[] = [];
+  const roles = rolesOf(s);
+  const to = `gửi ${AGENT_LABEL[roles.coder]}`;
 
   // Code
-  let code: Step = { key: `r${r.index}-code`, title: "Viết code", agent: "codex", status: "done", round: r.index };
+  let code: Step = { key: `r${r.index}-code`, title: "Viết code", agent: roles.coder, status: "done", round: r.index };
   if (r.status === "code") code.status = live ? "active" : failedHere ? "error" : "pending";
   if (r.status === "no_changes") code = { ...code, status: "warn", badge: "Không có thay đổi" };
   else if (r.status === "protected") code = { ...code, status: "error", badge: "Sửa file được bảo vệ → chờ duyệt" };
@@ -75,20 +82,20 @@ function roundSteps(s: OrchestratorState, r: RoundState, isLast: boolean): Step[
   if (s.verifyCmd) {
     const v: Step = { key: `r${r.index}-verify`, title: "Kiểm tra", agent: "shell", status: "pending", round: r.index };
     if (r.status === "verify") v.status = live ? "active" : failedHere ? "error" : "pending";
-    else if (r.status === "verify_failed") Object.assign(v, { status: "error", badge: "Thất bại → gửi Codex" });
+    else if (r.status === "verify_failed") Object.assign(v, { status: "error", badge: `Thất bại → ${to}` });
     else if (["review", "lgtm", "changes", "hook_failed"].includes(r.status)) Object.assign(v, { status: "done", badge: "Pass" });
     else if (r.status === "no_changes" || r.status === "protected") v.status = "skipped";
     steps.push(v);
   }
 
   // Review
-  const rv: Step = { key: `r${r.index}-review`, title: "Review", agent: "claude", status: "pending", round: r.index };
+  const rv: Step = { key: `r${r.index}-review`, title: "Review", agent: roles.reviewer, status: "pending", round: r.index };
   if (r.status === "review") rv.status = live ? "active" : failedHere ? "error" : "pending";
   else if (r.status === "lgtm") Object.assign(rv, { status: "done", badge: "LGTM" });
-  else if (r.status === "changes") Object.assign(rv, { status: "warn", badge: "Cần sửa → gửi Codex" });
-  else if (r.status === "hook_failed") Object.assign(rv, { status: "warn", badge: "LGTM nhưng hook commit chặn → gửi Codex" });
+  else if (r.status === "changes") Object.assign(rv, { status: "warn", badge: `Cần sửa → ${to}` });
+  else if (r.status === "hook_failed") Object.assign(rv, { status: "warn", badge: `LGTM nhưng hook commit chặn → ${to}` });
   else if (r.status === "verify_failed" || r.status === "no_changes" || r.status === "protected") rv.status = "skipped";
-  rv.tokens = claudeTok(r.reviewTokens);
+  rv.tokens = roles.reviewer === "claude" ? claudeTok(r.reviewTokens) : r.reviewTokens?.input ? `${fmtTokens(r.reviewTokens.input)} tok` : undefined;
   steps.push(rv);
   return steps;
 }
@@ -97,7 +104,14 @@ function buildSteps(s: OrchestratorState): Step[] {
   if (!s.id) return [];
   const steps: Step[] = [];
   if (s.usePlan) {
-    const plan: Step = { key: "plan", title: "Lập kế hoạch", agent: "claude", status: "done", tokens: claudeTok(s.planTokens) };
+    const planner = rolesOf(s).planner;
+    const plan: Step = {
+      key: "plan",
+      title: "Lập kế hoạch",
+      agent: planner,
+      status: "done",
+      tokens: planner === "claude" ? claudeTok(s.planTokens) : s.planTokens?.input ? `${fmtTokens(s.planTokens.input)} tok` : undefined,
+    };
     if (s.phase === "preflight" || s.phase === "plan") plan.status = s.running ? "active" : "pending";
     if (!s.running && s.rounds.length === 0 && (s.outcome === "error" || s.outcome === "cancelled")) plan.status = "error";
     steps.push(plan);
@@ -234,13 +248,14 @@ export function PipelineView({ live, viewing, onExitViewing, settings, rememberW
   const steps = useMemo(() => buildSteps(s), [s]);
   const followKey = steps.filter((x) => x.status === "active").pop()?.key ?? steps[steps.length - 1]?.key ?? "";
   const totals = useMemo(() => {
-    let claude = claudeFresh(s.planTokens);
-    let codex = 0;
+    const t = { claude: 0, codex: 0 };
+    const roles = rolesOf(s);
+    t[roles.planner] += claudeFresh(s.planTokens);
     for (const r of s.rounds) {
-      claude += claudeFresh(r.reviewTokens);
-      codex += r.codeTokens ?? 0;
+      t[roles.reviewer] += claudeFresh(r.reviewTokens);
+      t[roles.coder] += r.codeTokens ?? 0;
     }
-    return { claude, codex };
+    return t;
   }, [s]);
   const currentKey = selected ?? followKey;
   const output = stepOutput(s, currentKey);
@@ -329,7 +344,11 @@ export function PipelineView({ live, viewing, onExitViewing, settings, rememberW
             "Pipeline"
           )
         }
-        subtitle={readOnly ? s.workdir : "Codex code → kiểm tra → Claude review → lặp đến khi duyệt → push"}
+        subtitle={
+          readOnly
+            ? s.workdir
+            : `${AGENT_LABEL[eff.coder]} code → kiểm tra → ${AGENT_LABEL[eff.reviewer]} review → lặp đến khi duyệt → push`
+        }
         actions={
           s.id && (
             <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[12px] font-medium ring-1 ${meta.tone}`}>
@@ -413,7 +432,9 @@ export function PipelineView({ live, viewing, onExitViewing, settings, rememberW
               >
                 {project && <Chip icon={<FileCode2 className="h-3 w-3" />}>.quotaflow.json · {project.protectedPaths.length} vùng bảo vệ</Chip>}
                 <Chip icon={<RotateCw className="h-3 w-3" />}>Lặp đến khi LGTM · tối đa {eff.maxRounds}</Chip>
-                <Chip icon={<Workflow className="h-3 w-3" />}>{eff.usePlan ? "Claude lập plan" : "Bỏ plan (tiết kiệm)"}</Chip>
+                <Chip icon={<Workflow className="h-3 w-3" />}>
+                  {eff.usePlan ? `Plan: ${AGENT_LABEL[eff.planner]}` : "Bỏ plan"} · Code: {AGENT_LABEL[eff.coder]} · Review: {AGENT_LABEL[eff.reviewer]}
+                </Chip>
                 <Chip icon={<ShieldCheck className="h-3 w-3" />}>{eff.verifyCmd ? eff.verifyCmd : "Không có lệnh kiểm tra"}</Chip>
                 <Chip icon={<GitCommitHorizontal className="h-3 w-3" />}>
                   {!eff.autoCommit ? "Không tự commit" : eff.autoPush ? `Commit + push → ${eff.pushBranch}` : "Chỉ commit"}

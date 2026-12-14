@@ -88,6 +88,9 @@ export interface OrchestratorState {
   pushBranch: string;
   verifyCmd: string;
   usePlan: boolean;
+  planner: AgentId;
+  coder: AgentId;
+  reviewer: AgentId;
   protectedPaths: string[];
   projectConfig: boolean;
   planItemId: string | null;
@@ -125,7 +128,12 @@ export interface PlanItem {
   task: string;
   usePlan?: boolean | null;
   maxRounds?: number | null;
+  planner?: AgentId | null;
+  coder?: AgentId | null;
+  reviewer?: AgentId | null;
 }
+
+export type AgentId = "claude" | "codex";
 
 export interface ProjectConfig {
   maxRounds?: number | null;
@@ -136,6 +144,9 @@ export interface ProjectConfig {
   usePlan?: boolean | null;
   claudeEffort?: string | null;
   claudeModel?: string | null;
+  planner?: AgentId | null;
+  coder?: AgentId | null;
+  reviewer?: AgentId | null;
   protectedPaths: string[];
   note?: string | null;
   plan: PlanItem[];
@@ -150,4 +161,7 @@ export interface RunOptions {
   usePlan: boolean;
   claudeEffort: string;
   claudeModel: string;
+  planner: AgentId;
+  coder: AgentId;
+  reviewer: AgentId;
 }
